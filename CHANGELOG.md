@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.21.0 — 2026-12-03
+
+**Statusline — effort segment (EFF):**
+- **`EFF` shows the session's effort level** (`EFF high`) right after the
+  model, the value the dashboard has shown in its settings line since
+  v1.19.0. It comes from `effort.level` in the statusline JSON, so the
+  statusline reads no new file; it is hidden when Claude Code sends no effort
+  (older versions, a model without effort levels).
+- **On a narrow terminal EFF drops after BRN and CST, before PRJ**, so the
+  project and the limits stay visible longer than the effort.
+- The level is sanitized like a PRJ label (control, bidi and zero-width
+  characters, broken UTF-16 halves) and cut to 12 characters.
+
+**Internal:**
+- `shared.effort_level()` reads the level for both the statusline and the
+  dashboard settings line (`monitor._session_settings`). The dashboard shows
+  the same levels as before; it now also drops zero-width characters and
+  broken UTF-16 halves from a snapshot value.
+
+**Tests:** 1054 passing (+13).
+
 ## v1.20.0 — 2026-11-23
 
 **Statusline — project segment (PRJ), opt-in:**

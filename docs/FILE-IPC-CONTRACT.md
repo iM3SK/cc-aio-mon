@@ -1,4 +1,4 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.20.0
+# FILE-IPC CONTRACT: cc-aio-mon v1.21.0
 
 **Status**: Active  
 **Version**: 1.19.1 (`SCHEMA_VERSION` = 1)\
@@ -202,7 +202,7 @@ def load_state(sid):
 | `cost.total_cost_usd` | float | CC | USD spent in this session (cumulative) |
 | `cost.total_duration_ms` / `cost.total_api_duration_ms` | float | CC | Wall-clock and API time; dashboard DUR and APR |
 | `cost.total_lines_added` / `cost.total_lines_removed` | int | CC | Dashboard LNS |
-| `effort` | dict | CC | `{level}`; dashboard settings line under the title (`model │ effort │ permission mode`) |
+| `effort` | dict | CC | `{level}`; statusline EFF segment and dashboard settings line under the title (`model │ effort │ permission mode`), both via `shared.effort_level()` |
 | `session_name` | str | CC | Explicit session name; picker and header label |
 | `transcript_path` | str | CC | Session transcript; read for the title, permission mode, cost breakdown and agents |
 | `cwd` | str | CC | Working directory; `--list` output |
@@ -901,6 +901,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.20.0\
+**Document Version**: 1.21.0\
 **Last Verified**: 2026-11-13  
 **Status**: Production

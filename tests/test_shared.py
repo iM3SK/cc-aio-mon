@@ -1883,6 +1883,28 @@ class TestResolveProject(unittest.TestCase):
         width = sum(shared.char_width(c) for c in p["label"])
         self.assertLessEqual(width, shared.PROJECT_LABEL_MAX)
 
+
+class TestEffortLevel(unittest.TestCase):
+
+    def test_reads_level(self):
+        self.assertEqual(shared.effort_level({"effort": {"level": "high"}}), "high")
+
+    def test_empty_when_missing_or_malformed(self):
+        for data in (None, [], {}, {"effort": None}, {"effort": "high"}, {"effort": []},
+                     {"effort": {}}, {"effort": {"level": None}}, {"effort": {"level": 2}},
+                     {"effort": {"level": "   "}}):
+            with self.subTest(data=data):
+                self.assertEqual(shared.effort_level(data), "")
+
+    def test_strips_controls_bidi_zero_width_and_lone_surrogates(self):
+        level = "\x1b[2Jh\u202ei\u200bg\ufeffh\ud83d"
+        self.assertEqual(shared.effort_level({"effort": {"level": level}}), "[2Jhigh")
+
+    def test_cut_to_max(self):
+        level = shared.effort_level({"effort": {"level": "x" * 40}})
+        self.assertEqual(len(level), shared.EFFORT_LEVEL_MAX)
+
+
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False)
     sys.exit(0 if result.result.wasSuccessful() else 1)

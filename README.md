@@ -145,6 +145,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 | **DUR** | Session duration (sub-stat of APR) | — | dashboard |
 | **CHR** | Cache hit rate: cache read / (input + cache read + cache write) | 0-100% | dashboard |
 | **PRJ** | Project the session works in — folder name or your own label from a config file; off until you create the file (see below) | — | statusline |
+| **EFF** | Effort level of the session (`low` … `max`), as sent by Claude Code; hidden when it sends none | — | statusline (dashboard: settings line) |
 | **CTX** | Context window usage | 0-100% | statusline + dashboard |
 | **CCH** | Prompt-cache countdown — time until the cached conversation goes cold (shown from 50 min down), then `cold` + the tokens the next message re-caches; Claude Code v2.1.251+ (see below) | — | statusline |
 | **5HL** | 5-hour rate limit usage + reset countdown (`→ 2h 15m`) | 0-100% | statusline + dashboard |
@@ -174,7 +175,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 
 ### Statusline
 
-Runs automatically on each Claude Code status update via stdin JSON. Outputs a single ANSI-colored line: PRJ (when enabled) │ Model │ CTX │ CCH │ 5HL → countdown │ FBL → countdown │ 7DL → countdown │ CST │ BRN. Trailing segments drop when terminal is narrow (FBL drops before 7DL; CCH drops after BRN and CST, before FBL; PRJ drops after CST, before CCH). No background padding — CC notifications share the right side of the row. APR and CHR live only in the dashboard where the horizontal space isn't constrained.
+Runs automatically on each Claude Code status update via stdin JSON. Outputs a single ANSI-colored line: PRJ (when enabled) │ Model │ EFF │ CTX │ CCH │ 5HL → countdown │ FBL → countdown │ 7DL → countdown │ CST │ BRN. Trailing segments drop when terminal is narrow (FBL drops before 7DL; CCH drops after BRN and CST, before FBL; EFF drops after CST, before PRJ; PRJ drops after EFF, before CCH). No background padding — CC notifications share the right side of the row. APR and CHR live only in the dashboard where the horizontal space isn't constrained.
 
 **FBL — Fable weekly pool.** The [Claude Code statusline protocol](https://code.claude.com/docs/en/statusline) supplies the 5-hour and 7-day limits (plus `spend_limit`) but no per-model weekly pool, so FBL is read from Claude Code's own, undocumented usage cache (`cachedUsageUtilization` in `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) — the data `/usage` shows. OAuth credentials are never read. The segment appears only when that cache holds a valid Fable bucket for the logged-in account; a copy older than 30 minutes (or twice the refresh interval, when that is longer) is shown dimmed with `~`, and one older than a day or past its reset is hidden. The internal, version-dependent refresher is best effort: it sends a `get_usage` control request without a prompt to a detached `claude -p`, with hooks disabled and session persistence disabled. It starts only from an existing valid Fable cache. If the cache is missing or you switch accounts, run `/usage` once to bootstrap it. Set `CC_AIO_MON_FABLE_REFRESH_SEC=0` to keep FBL read-only — see [CONFIGURATION.md](docs/CONFIGURATION.md).
 
