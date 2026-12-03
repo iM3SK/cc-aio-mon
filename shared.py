@@ -57,7 +57,7 @@ DATA_DIR = pathlib.Path(tempfile.gettempdir()) / DATA_DIR_NAME
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 # Single source of truth for app version — imported by monitor.py, pulse.py, update.py
-VERSION = "1.20.0"
+VERSION = "1.21.0"
 
 # File-IPC contract version. Statusline writes this field on every snapshot
 # and history entry; bumped when the JSON shape changes incompatibly. Monitor's
@@ -989,6 +989,21 @@ def _project_label(value) -> Optional[str]:
         return None
     s = _PROJECT_LABEL_DROP_RE.sub("", _sanitize(value)).strip()
     return ellipsize(s, PROJECT_LABEL_MAX) if s else None
+
+
+EFFORT_LEVEL_MAX = 12  # characters; Claude Code's levels are short words (low … max)
+
+
+def effort_level(data) -> str:
+    """The session's effort level from the statusline JSON (`effort.level`),
+    '' when it is missing or not a string. Sanitized like a PRJ label (lone
+    surrogates and zero-width characters too, so printing it cannot kill the
+    line) and cut to EFFORT_LEVEL_MAX characters. Shared by the statusline EFF
+    segment and the dashboard settings line."""
+    level = as_dict(as_dict(data).get("effort")).get("level")
+    if not isinstance(level, str):
+        return ""
+    return _PROJECT_LABEL_DROP_RE.sub("", _sanitize(level)).strip()[:EFFORT_LEVEL_MAX]
 
 
 def _project_color(name, default) -> str:

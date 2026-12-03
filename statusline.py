@@ -41,7 +41,8 @@ from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sani
                     read_fable_weekly, fable_display_state, FABLE_REFRESH_SEC, FABLE_SETTINGS_STEM,
                     STALE_DIM_SEC,
                     projects_config_path, load_projects_config, resolve_project,
-                    R, B, C_RED, C_GRN, C_YEL, C_DIM, C_MUT, C_LABEL, C_MONEY)
+                    effort_level,
+                    R, B, C_RED, C_GRN, C_YEL, C_DIM, C_MUT, C_WHT, C_LABEL, C_MONEY)
 
 
 
@@ -146,6 +147,17 @@ def seg_model(data):
     name = _sanitize(as_dict(data.get("model")).get("display_name", ""))
     name = strip_context_suffix(name).replace(" (200k)", "")
     text = f"{B}{C_LABEL}{name}{R}"
+    return text, sum(char_width(c) for c in _ANSI_RE.sub("", text))
+
+
+def seg_effort(data):
+    """Effort level (EFF) from the stdin `effort.level`, the value the
+    dashboard shows in its settings line. Hidden when Claude Code sends none
+    (older versions, a model without effort levels)."""
+    level = effort_level(data)
+    if not level:
+        return None
+    text = f"{C_LABEL}{B}EFF{R} {C_WHT}{level}{R}"
     return text, sum(char_width(c) for c in _ANSI_RE.sub("", text))
 
 
@@ -373,7 +385,9 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
     CST but before FBL — it only appears when the cache is about to expire or
     is already cold. PRJ (opt-in, `project_for`) leads the line and goes after
     BRN and CST but before CCH: the project names the session, the limits come
-    after it in importance. Every other segment keeps the historic
+    after it in importance. EFF sits right after the model and goes after BRN
+    and CST but before PRJ: a setting of the session matters less than the
+    project the user switched on. Every other segment keeps the historic
     drop-from-the-right order.
     """
     sv = _SEP_VLEN
@@ -382,6 +396,7 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
     all_segs = [(rank, s) for rank, s in [
         (5.5, seg_project(project)),
         (0, seg_model(data)),
+        (5.75, seg_effort(data)),
         (1, seg_ctx(data)),
         (5, seg_cache(data)),
         (2, seg_5hl(data, rl_age)),

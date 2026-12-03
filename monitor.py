@@ -65,7 +65,7 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     WARN_PCT, CRIT_PCT,
                     DATA_DIR, VERSION, SCHEMA_VERSION,
                     RESERVED_SIDS, strip_context_suffix, compact_context_suffix,
-                    badge_context_suffix,
+                    badge_context_suffix, effort_level,
                     check_syntax_after_pull, verify_origin_remote,
                     git_current_branch, git_tracked_changes, git_ahead_behind, git_remote_version,
                     git_new_commits, git_remote_changelog_entry, git_head_commit, git_pull_ff_only,
@@ -1563,9 +1563,8 @@ def _session_settings(data):
     fields win (statusline `effort.level`, desktop `permission_mode`); the
     transcript's latest records fill the gaps — the statusline JSON carries
     no permission mode."""
-    effort = as_dict(data.get("effort")).get("level")
+    effort = effort_level(data)
     perm = data.get("permission_mode")
-    effort = effort if isinstance(effort, str) and effort else ""
     perm = perm if isinstance(perm, str) and perm else ""
     if not (effort and perm):
         meta = transcripts._scan_transcript_meta(data.get("transcript_path")) or {}

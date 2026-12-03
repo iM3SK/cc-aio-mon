@@ -1573,6 +1573,87 @@ class TestProjectFor(unittest.TestCase):
         self.assertEqual(p["label"], statusline.PROJECT_CONFIG_ERROR_LABEL)
 
 
+class TestSegEffort(unittest.TestCase):
+
+    def test_renders_eff_level(self):
+        text, vl = statusline.seg_effort({"effort": {"level": "xhigh"}})
+        self.assertEqual(_ANSI_RE.sub("", text), "EFF xhigh")
+        self.assertIn(shared.C_WHT, text)
+        self.assertEqual(vl, _vlen(text))
+
+    def test_hidden_without_level(self):
+        for data in ({}, {"effort": None}, {"effort": "high"}, {"effort": {}},
+                     {"effort": {"level": ""}}, {"effort": {"level": 3}}):
+            with self.subTest(data=data):
+                self.assertIsNone(statusline.seg_effort(data))
+
+    def test_hostile_level_is_sanitized(self):
+        text, vl = statusline.seg_effort({"effort": {"level": "hi\x1b[31mgh\u202e"}})
+        self.assertEqual(_ANSI_RE.sub("", text), "EFF hi[31mgh")
+        self.assertEqual(vl, _vlen(text))
+
+
+class TestBuildLineEffort(unittest.TestCase):
+
+    def _data(self, level="high"):
+        return _full_data(effort={"level": level})
+
+    def _plain(self, cols, project=None):
+        return _ANSI_RE.sub("", build_line(self._data(), cols, brn=0.5, project=project))
+
+    def test_no_effort_leaves_line_unchanged(self):
+        self.assertEqual(build_line(_full_data(), 300, brn=0.5),
+                         build_line(_full_data(effort={}), 300, brn=0.5))
+
+    def test_right_after_model(self):
+        self.assertTrue(self._plain(300).startswith("Opus 4 │ EFF high │ CTX"))
+
+    def test_after_project_when_both_shown(self):
+        plain = self._plain(300, project={"label": "Shop", "color": C_GRN})
+        self.assertTrue(plain.startswith("PRJ Shop │ Opus 4 │ EFF high │ CTX"))
+
+    def test_drop_order_after_brn_and_cost_before_project(self):
+        project = {"label": "Shop", "color": C_GRN}
+        widths = range(_vlen(build_line(self._data(), 300, brn=0.5, project=project)), 10, -1)
+        without_eff = None
+        for cols in widths:
+            plain = self._plain(cols, project)
+            if "EFF" not in plain:
+                without_eff = plain
+                break
+            # while EFF is still shown, nothing ranked below it may have gone
+            for code in ("PRJ", "CTX", "5HL", "7DL"):
+                self.assertIn(code, plain, cols)
+        self.assertIsNotNone(without_eff)
+        self.assertNotIn("BRN", without_eff)
+        self.assertNotIn("CST", without_eff)
+        self.assertIn("PRJ", without_eff)
+
+    def test_fits_cols(self):
+        for cols in (20, 40, 80, 120, 300):
+            with self.subTest(cols=cols):
+                self.assertLessEqual(_vlen(build_line(self._data(), cols, brn=0.5)), cols)
+
+    def test_main_renders_eff_from_stdin(self):
+        import io
+        payload = {"session_id": "effort-fixture", "model": {"display_name": "Opus 5.5"},
+                   "effort": {"level": "max"}}
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["statusline.py"]), \
+             patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()))), \
+             patch.object(sys, "stdout", output), \
+             patch("statusline.ensure_utf8_stdout"), \
+             patch("statusline._get_terminal_width", return_value=300), \
+             patch("statusline._load_history_for_rates", return_value=[]), \
+             patch("statusline.read_fable_weekly", return_value=None), \
+             patch("statusline.project_for", return_value=None), \
+             patch("statusline.write_shared_state") as write, \
+             patch("statusline._maybe_refresh_fable"):
+            statusline.main()
+        self.assertIn("Opus 5.5 │ EFF max", _ANSI_RE.sub("", output.getvalue()))
+        write.assert_called_once_with(payload)
+
+
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False)
     sys.exit(0 if result.result.wasSuccessful() else 1)
