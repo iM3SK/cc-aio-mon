@@ -370,18 +370,18 @@ Platform-specific troubleshooting is in the setup guides:
 ```bash
 # macOS / Linux
 cd ~/.cc-aio-mon
-python3 update.py             # check only (no changes)
+python3 update.py             # check only (fetches origin/main, no local changes)
 python3 update.py --apply     # check + git pull
 ```
 
 ```powershell
 # Windows (PowerShell)
 cd "$env:USERPROFILE\.cc-aio-mon"
-py update.py                  # check only (no changes)
+py update.py                  # check only (fetches origin/main, no local changes)
 py update.py --apply          # check + git pull
 ```
 
-The script is **read-only by default** — it shows you what would change (version, new commits, CHANGELOG preview) and only pulls when you add `--apply`. It aborts safely if your working tree is dirty, you're on a different branch, or history has diverged.
+Without `--apply` the script **leaves your working tree alone** — it fetches `origin/main` and shows you what would change (version, new commits, CHANGELOG preview) and only pulls when you add `--apply`. It aborts safely if your working tree is dirty, you're on a different branch, or history has diverged.
 
 **From inside the monitor:** you can also update without leaving the TUI — press `u` to open the update manager (current vs remote version, new commits, changelog preview, safety warnings), then `a` to apply. It runs the same `git pull --ff-only` + post-pull syntax check as `update.py --apply`; restart the monitor afterwards to load the new code.
 

@@ -751,6 +751,21 @@ class TestCalcCrossSessionCosts(unittest.TestCase):
         self.assertAlmostEqual(today, 5.0, places=2)
         self.assertGreater(week, 0.0)
 
+    def test_newer_schema_lines_skipped(self):
+        import pathlib, json, time
+        from datetime import datetime
+        today_start = datetime.combine(datetime.today().date(),
+                                       datetime.min.time()).timestamp()
+        entries = [
+            json.dumps({"t": today_start - 100, "cost": {"total_cost_usd": 0.0}}),
+            json.dumps({"t": time.time(), "cost": {"total_cost_usd": 5.0},
+                        "_schema_version": shared.SCHEMA_VERSION + 1}),
+        ]
+        jl = pathlib.Path(self.tmpdir) / "sess2.jsonl"
+        jl.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        today, _week = calc_cross_session_costs()
+        self.assertEqual(today, 0.0)
+
     def test_invalid_sid_skipped(self):
         import pathlib
         jl = pathlib.Path(self.tmpdir) / "..evil.jsonl"
@@ -2612,6 +2627,14 @@ class TestListSessions(unittest.TestCase):
         self.assertEqual(list_sessions(), [])
         self.assertTrue(f.exists())
         self.assertIn(f.stem, RESERVED_SIDS)
+
+    def test_newer_schema_snapshot_not_offered(self):
+        # F-035: load_state refuses it, so the picker must not offer it either.
+        p = pathlib.Path(self._tmp) / "newerSchema1.json"
+        p.write_text(json.dumps({"model": {"display_name": "Opus"},
+                                 "_schema_version": shared.SCHEMA_VERSION + 1}), encoding="utf-8")
+        self.assertEqual(list_sessions(), [])
+        self.assertTrue(p.exists())
 
     def test_valid_session_found(self):
         sid = "validSession123"

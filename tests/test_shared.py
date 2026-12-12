@@ -835,6 +835,19 @@ class TestEnvPct(unittest.TestCase):
         with patch.dict(os.environ, {"CLAUDE_STATUS_TESTVAR": "80"}):
             self.assertEqual(shared._env_pct("CLAUDE_STATUS_TESTVAR", 50.0), 80.0)
 
+    def test_non_finite_and_out_of_range_use_default(self):
+        # nan would disable the threshold (pct >= nan is always False).
+        for raw in ("nan", "inf", "-inf", "-1", "100.5", "1e400"):
+            with self.subTest(raw=raw):
+                with patch.dict(os.environ, {"CLAUDE_STATUS_TESTVAR": raw}):
+                    self.assertEqual(shared._env_pct("CLAUDE_STATUS_TESTVAR", 50.0), 50.0)
+
+    def test_range_bounds_accepted(self):
+        for raw, want in (("0", 0.0), ("100", 100.0)):
+            with self.subTest(raw=raw):
+                with patch.dict(os.environ, {"CLAUDE_STATUS_TESTVAR": raw}):
+                    self.assertEqual(shared._env_pct("CLAUDE_STATUS_TESTVAR", 50.0), want)
+
 
 class TestEnsureUtf8Stdout(unittest.TestCase):
     """Audit P1-9: ensure_utf8_stdout is called by every entry point
@@ -1005,6 +1018,59 @@ class TestContextSuffixHelpers(unittest.TestCase):
 
     def test_badge_empty_input(self):
         self.assertEqual(shared.badge_context_suffix(""), "")
+
+
+class TestHistoryReadersHardening(unittest.TestCase):
+    """F-035: oversized history, huge timestamps and newer-schema records."""
+
+    _T = 1_700_000_000.0
+
+    def test_calc_rates_huge_or_non_finite_t_does_not_raise(self):
+        for bad in (10 ** 400, float("inf"), float("nan"), "1e999"):
+            with self.subTest(bad=repr(bad)[:12]):
+                hist = [{"t": self._T, "cost": {"total_cost_usd": 1.0}},
+                        {"t": bad, "cost": {"total_cost_usd": 2.0}}]
+                self.assertEqual(shared.calc_rates(hist), (None, None))
+
+    def test_read_tail_small_and_large_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "h.jsonl"
+            p.write_bytes(b"a\nbb\nccc\n")
+            self.assertEqual(shared.read_tail(p, 100), b"a\nbb\nccc\n")
+            # Last 6 bytes are "b\nccc\n": the partial "b" line is dropped.
+            self.assertEqual(shared.read_tail(p, 6), b"ccc\n")
+            self.assertIsNone(shared.read_tail(pathlib.Path(td) / "missing", 10))
+
+    def test_load_history_over_read_cap_returns_newest_lines(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as td:
+            dd = pathlib.Path(td)
+            sid = "bigsession"
+            pad = "x" * 3000  # ~3 KiB lines: 800 of them exceed HISTORY_READ_MAX
+            lines = [_json.dumps({"t": self._T + i, "pad": pad}) for i in range(800)]
+            data = "\n".join(lines) + "\n"
+            self.assertGreater(len(data), shared.HISTORY_READ_MAX)
+            (dd / f"{sid}.jsonl").write_text(data, encoding="utf-8")
+            result = shared.load_history(sid, n=5, data_dir=dd)
+            self.assertEqual([e["t"] for e in result], [self._T + i for i in range(795, 800)])
+
+    def test_load_history_skips_newer_schema_lines(self):
+        import json as _json
+        with tempfile.TemporaryDirectory() as td:
+            dd = pathlib.Path(td)
+            sid = "schemasession"
+            rows = [{"t": self._T, "_schema_version": shared.SCHEMA_VERSION},
+                    {"t": self._T + 1, "_schema_version": shared.SCHEMA_VERSION + 1},
+                    {"t": self._T + 2}]
+            (dd / f"{sid}.jsonl").write_text("\n".join(_json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            result = shared.load_history(sid, n=10, data_dir=dd)
+            self.assertEqual([e["t"] for e in result], [self._T, self._T + 2])
+
+    def test_schema_readable(self):
+        self.assertTrue(shared.schema_readable({}))
+        self.assertTrue(shared.schema_readable({"_schema_version": shared.SCHEMA_VERSION}))
+        self.assertTrue(shared.schema_readable({"_schema_version": "9"}))
+        self.assertFalse(shared.schema_readable({"_schema_version": shared.SCHEMA_VERSION + 1}))
 
 
 class TestCalcRatesOrdering(unittest.TestCase):

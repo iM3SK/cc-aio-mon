@@ -120,7 +120,7 @@ If you add a new env var, add it here in the same commit.
 - **Default:** `0` — the model's window from `transcripts._MODELS`
   (`_model_context_window`: 1 000 000 for current models, 200 000 for
   Haiku 4.5 and older), or 1 000 000 when the requested model carries `[1m]`
-- **Read by:** `monitor.py` (`_env_float` → `DESKTOP_CTX_SIZE`)
+- **Read by:** `transcripts.py` (`_env_float` → `_desktop_ctx_env`)
 - **Effect:** context-window size used for `CTX` of desktop app sessions,
   which are read from the transcript and carry no window size.
 
@@ -140,8 +140,9 @@ shells; new thresholds go under `CC_AIO_MON_*`.
 - **Effect:** percentage threshold at which `CTX` / `5HL` / `FBL` / `7DL` /
   `CTR` flip from green to yellow. `CHR` uses its miss rate (100 − hit rate)
   against the same threshold.
-- **Parser:** `shared._env_pct` — invalid / empty values silently fall back
-  to the default (see `tests/test_shared.py::TestEnvPct`).
+- **Parser:** `shared._env_pct` — invalid, empty, non-finite (`nan`, `inf`)
+  and out-of-range (outside 0–100) values silently fall back to the default
+  (see `tests/test_shared.py::TestEnvPct`).
 
 ### `CLAUDE_STATUS_CRIT`
 
@@ -228,6 +229,23 @@ have a documented diagnostic anchor.
   `monitor.py` scans read-only for AI-generated session titles
   (`_scan_ai_title`) and cross-session token/cost aggregates
   (`scan_transcript_stats`).
+
+### `PATH` / `PATHEXT`
+
+- **Type:** OS search path / executable extensions (Windows)
+- **Default:** OS default
+- **Read by:** `shared.py` (`which_abs`)
+- **Effect:** resolves external executables (`git`, `claude`) to absolute
+  paths before they are run; on Windows `PATHEXT` supplies the extensions
+  tried.
+
+### `SystemRoot`
+
+- **Type:** path (Windows)
+- **Default:** OS default (`C:\Windows`)
+- **Read by:** `statusline.py`
+- **Effect:** locates `taskkill.exe`, which stops the FBL refresher's
+  process tree; falls back to `C:\Windows`.
 
 ### `PYTHONUTF8`
 

@@ -62,7 +62,7 @@ Work through these in order before creating any tag.
   python3 tests.py     # macOS / Linux
   ```
   `tests.py` is a thin wrapper that runs `unittest discover tests/`
-  (`tests.py:main()`). Current baseline: **1049 tests** (after v1.20.1; platform
+  (`tests.py:main()`). Current baseline: **1060 tests** (after v1.20.2; platform
   skips vary). The new release's count must be >= this number unless tests were
   intentionally removed (document the removal in CHANGELOG).
 
@@ -182,7 +182,8 @@ headers, bullet list under each, blank line, trailing test count line.
   ```
   py tests.py
   ```
-  All tests must pass. The `tests/` package has one module per source file
+  All tests must pass. The `tests/` package has one test module per source
+  file except `transcripts.py`, whose tests live in `test_monitor.py`
   (`test_statusline.py`, `test_monitor.py`, `test_shared.py`,
   `test_pulse.py`, `test_update.py`). The `tests.py` wrapper runs all of
   them via `unittest discover`.
@@ -210,8 +211,8 @@ headers, bullet list under each, blank line, trailing test count line.
   `Already up to date`, the push has not reached origin yet — do not tag.
 
 - [ ] **Cross-platform (if possible).**
-  The README CI badge documents: Ubuntu 3.8 / 3.10 / 3.11 / 3.12, Windows
-  3.12, macOS 3.12. If you only have one platform locally, push to a branch
+  The CI matrix (`.github/workflows/tests.yml`, README): Ubuntu 3.8 / 3.10 /
+  3.11 / 3.12 / 3.13 / 3.14, Windows 3.12, macOS 3.12. If you only have one platform locally, push to a branch
   first and let CI run before merging and tagging.
 
 ---
@@ -308,8 +309,8 @@ following are true after your push:
 | `git pull --ff-only` succeeds | Requires `main` is linear (no force-push, no rebase of published history) | `git pull` exits non-zero; user is left on old version with the rollback tag as recovery point |
 | Post-pull syntax check passes | `shared.check_syntax_after_pull(repo_root)` iterates `PY_FILES` (`shared.py`) | CLI exits 1; TUI reports failure with the verified recovery commit. Missing and unreadable files also fail verification |
 
-**Critical constraint:** `git pull --ff-only` requires that `origin/main` is a
-fast-forward ancestor of the user's local `main`. If you ever rebase or
+**Critical constraint:** `git pull --ff-only` requires that the user's local
+`main` is an ancestor of `origin/main` (the pull is a fast-forward). If you ever rebase or
 force-push `main` after users have pulled, `git pull --ff-only` will fail with
 `fatal: Not possible to fast-forward, aborting` for every existing install.
 There is no recovery path short of users manually running `git reset --hard
@@ -333,8 +334,9 @@ not have the operational capacity to soak releases, and adding channels would
 complicate the update path for a marginal cohort. The accepted mitigations are:
 
 - **Pre-tag gate (post-merge):** `release-smoke.yml` runs the *real*
-  `update.py --apply` path from the previous tag on every push to `main`. It
-  triggers *after* the merge (not on the PR), so the merge precedes the smoke
+  `update.py --apply` path from the previous tag on every push to `main` that
+  changes a `.py` file or the workflow itself (`paths` filter; a release always
+  qualifies because it bumps `shared.py`). It triggers *after* the merge (not on the PR), so the merge precedes the smoke
   run; wait for it to pass before tagging (Section 5, step 4). A broken
   self-update is caught here before the release is tagged and announced.
 - **Per-user rollback:** `update.py --apply` writes a `pre-update-*` tag before

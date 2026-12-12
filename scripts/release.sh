@@ -111,6 +111,8 @@ main is branch-protected — land the release via PR (docs/RELEASE.md Section 5)
   git push origin release/v$VERSION
   gh pr create --fill --base main
   gh pr merge --squash --delete-branch
+  # wait for release-smoke on main to pass BEFORE tagging (Section 5, step 4)
+  gh run watch "\$(gh run list --workflow=release-smoke.yml --branch=main --limit=1 --json databaseId --jq '.[0].databaseId')"
   git switch main && git pull --ff-only origin main
   git tag -s v$VERSION -m "v$VERSION — <one-line summary from CHANGELOG>"
   git push origin v$VERSION

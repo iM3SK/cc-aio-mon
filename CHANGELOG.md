@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.20.2 — 2026-12-12
+
+**Bug fixes:**
+- **Long history lines no longer stop trimming and rates.** A session history
+  that outgrew the 2 MB read cap was skipped whole, so it grew without bound
+  and BRN/CTR stayed empty. Reads now take the newest 2 MB (`shared.read_tail`)
+  and a trim keeps at most 1000 lines and half of the 1 MB trigger.
+- **A corrupt history timestamp no longer crashes the statusline.** A huge or
+  non-finite `t` (for example `1e999`) counts as missing in `calc_rates`.
+- **Threshold variables reject `nan`, `inf` and values outside 0–100.**
+  `CLAUDE_STATUS_WARN` / `CLAUDE_STATUS_CRIT` fall back to the default
+  instead of silently disabling a color threshold.
+- **Every reader skips records from a newer schema.** The session picker, the
+  history reader and the cross-session cost scan now apply the same
+  `_schema_version` gate as `load_state` (`shared.schema_readable`).
+
+**Release process:**
+- Version Gate fails when `shared.VERSION` goes down, not only when it stays
+  the same.
+- `scripts/release.sh` prints the wait for release-smoke before tagging.
+
+**Docs:** `--list` and `update.py` without `--apply` described with the files
+they change; environment catalog fixed (`CC_MON_DESKTOP_CTX`, `PATH`,
+`PATHEXT`, `SystemRoot`); snapshot vs. history `t`; release-smoke trigger,
+CI matrix and fast-forward direction in RELEASE.md.
+
+**Tests:** 1060 passing (+11).
+
 ## v1.20.1 — 2026-12-12
 
 **Bug fixes:**

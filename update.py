@@ -247,7 +247,7 @@ def _main():
         CYN = "\033[36m"; DIM = "\033[2m"; R = "\033[0m"
 
     parser = argparse.ArgumentParser(
-        description="CC AIO MON self-update. Read-only by default.",
+        description="CC AIO MON self-update. Without --apply it only fetches origin/main and leaves the working tree unchanged.",
     )
     parser.add_argument(
         "--apply",

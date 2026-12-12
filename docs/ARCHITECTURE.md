@@ -1,6 +1,6 @@
 # CC AIO MON — Architecture Overview
 
-> v1.20.1 · Target reader: new contributor who just cloned the repo.
+> v1.20.2 · Target reader: new contributor who just cloned the repo.
 > Goal: understand "where is what and how do things relate" in ~10 minutes.
 > For the full feature reference see [README.md](../README.md).
 > For the IPC field schema see [FILE-IPC-CONTRACT.md](FILE-IPC-CONTRACT.md).
@@ -100,8 +100,9 @@ via `urllib.request.build_opener(urllib.request.ProxyHandler({}))` and stores it
 in module-local `_OPENER`; all fetch calls use that opener so Pulse fetches
 cannot be silently routed through an injected proxy.
 
-**update.py** — Entry point 3 (CLI self-updater). Read-only by default; add
-`--apply` to run `git pull --ff-only`. Guards: clean working tree, on `main`
+**update.py** — Entry point 3 (CLI self-updater). Without `--apply` it leaves
+the working tree and `main` alone but runs `git fetch origin main` (updates
+`origin/main` and `FETCH_HEAD`); add `--apply` to run `git pull --ff-only`. Guards: clean working tree, on `main`
 branch, no divergence. Creates a `pre-update-YYYYMMDD-HHMMSS` rollback tag
 before each pull. Runs `shared.check_syntax_after_pull()` on all six modules
 after the pull; missing, unreadable or invalid files fail verification. Both
@@ -171,8 +172,8 @@ flowchart LR
 
 The IPC contract: `statusline.write_shared_state()` serializes the full
 Claude Code payload plus `_schema_version` (= `shared.SCHEMA_VERSION`, currently
-`1`) and a Unix timestamp `t` into both the snapshot JSON and each JSONL history
-line. Fields are read via `dict.get()`, and `monitor.load_state()` refuses a
+`1`) into both the snapshot JSON and each JSONL history line; only the history
+line also gets a Unix timestamp `t`. Fields are read via `dict.get()`, and `monitor.load_state()` refuses a
 snapshot whose `_schema_version` is newer than its own `SCHEMA_VERSION`.
 The canonical field list lives in `shared.py` constants and the v1.12.0
 CHANGELOG entry.
@@ -330,7 +331,8 @@ Three reliability features landed together in v1.12.0 (2026-05-22):
 after the `--list` early-return. A second interactive instance exits immediately
 with a human-readable error pointing to the lock file. The lock file contains
 the holder's PID for diagnosis. `--list` mode is intentionally exempt because
-it is a one-shot non-interactive read.
+it is a one-shot non-interactive run; it still applies the retention purge of
+`list_sessions()` (expired snapshots, histories and orphan temp files).
 
 **Lock-dir failure:** both entry points stop if the data directory cannot be
 verified or the singleton lock cannot be acquired. The CLI updater closes its

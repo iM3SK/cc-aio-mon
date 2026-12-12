@@ -55,7 +55,7 @@ import time
 import traceback
 from datetime import datetime, timedelta
 
-from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read, f_tok, f_cost, f_dur, f_cd,
+from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read, schema_readable, f_tok, f_cost, f_dur, f_cd,
                     nonnegative_number, f_cost_value,
                     char_width, ellipsize as _ellipsize, is_safe_dir, ensure_data_dir, ensure_utf8_stdout, run_git,
                     load_history as _shared_load_history,
@@ -707,7 +707,7 @@ def calc_cross_session_costs():
         entries = []
         for ln in raw_bytes.splitlines():
             entry = json_object(ln)
-            if entry is not None:
+            if entry is not None and schema_readable(entry):
                 entries.append(entry)
         if not entries:
             continue
@@ -862,6 +862,8 @@ def list_sessions():
             d = json_object(raw)
             if d is None or ("model" in d and not isinstance(d["model"], dict)):
                 continue
+            if not schema_readable(d):
+                continue  # newer-build snapshot: load_state would refuse it too
             # Skip snapshots without usable model info (test artifacts / incomplete writes)
             display_name = _sanitize(as_dict(d.get("model")).get("display_name", "")).strip()
             if not display_name:
