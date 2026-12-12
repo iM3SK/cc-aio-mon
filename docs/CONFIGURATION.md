@@ -43,9 +43,11 @@ If you add a new env var, add it here in the same commit.
 - **Effect:** suppresses the `pulse.py` background thread that probes
   `status.claude.com` + the Anthropic API ping endpoint. The Anthropic Pulse
   modal (key `p`; displays the `STB` stability metric and related indicators)
-  becomes unavailable.
+  still opens but receives no data and stays at `AWAITING DATA`.
 - **When to set:** offline use, restricted egress, CI environments,
-  privacy-sensitive setups that should not emit any outbound HTTP.
+  privacy-sensitive setups that should not contact Anthropic. It does not
+  stop the hourly release check; for zero outbound traffic also set
+  `CC_AIO_MON_NO_UPDATE_CHECK=1`.
 
 ### `CC_AIO_MON_REMOTE`
 

@@ -295,7 +295,7 @@ The ranges apply to CTX, 5HL, FBL, 7DL and CTR in the statusline and the dashboa
 | `CC_AIO_MON_REMOTE` | *(unset)* | dashboard + updater | Accepted `origin` URL for self-update (e.g. your fork) |
 | `CLAUDE_CONFIG_DIR` | *(unset)* | all | Claude Code config directory (transcripts and `.claude.json`); defaults to `~/.claude` and `~` |
 | `CC_AIO_MON_NO_UPDATE_CHECK` | *(unset)* | dashboard | Set to `1` to disable background release check |
-| `CC_AIO_MON_NO_PULSE` | *(unset)* | dashboard | Set to `1` to disable background Anthropic Pulse worker (no outbound network) |
+| `CC_AIO_MON_NO_PULSE` | *(unset)* | dashboard | Set to `1` to disable background Anthropic Pulse worker (no requests to Anthropic; for zero outbound traffic also set `CC_AIO_MON_NO_UPDATE_CHECK`) |
 
 Full reference with types and edge cases: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
