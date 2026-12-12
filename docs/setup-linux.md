@@ -118,10 +118,10 @@ The Anthropic Pulse worker (`p` in the dashboard) performs unauthenticated HTTPS
 - `status.claude.com` — public status JSON
 - `api.anthropic.com` — liveness probe (expects 401/405)
 
-No credentials, no user data, no request body is sent. If you are behind a restrictive firewall or prefer zero outbound traffic, disable the worker:
+No credentials, no user data, no request body is sent. If you are behind a restrictive firewall, disable the worker with `CC_AIO_MON_NO_PULSE=1`. The hourly release check (`git fetch` from GitHub) has its own switch; for zero outbound traffic, disable both:
 
 ```bash
-CC_AIO_MON_NO_PULSE=1 python3 monitor.py
+CC_AIO_MON_NO_PULSE=1 CC_AIO_MON_NO_UPDATE_CHECK=1 python3 monitor.py
 ```
 
 ## CI status

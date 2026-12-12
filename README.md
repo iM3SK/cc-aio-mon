@@ -111,7 +111,7 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 - **Responsive layout** — statusline drops right segments for narrow terminals. Dashboard compresses sections automatically.
 - **Multi-session** — auto-detects CLI sessions via temp files and desktop app sessions via their transcripts. Scrolling two-section picker (CLI / desktop app) for multiple sessions. Press `s` to switch anytime. The picker and dashboard header show Claude Code's auto-generated session title (`ai-title` records in the transcript) when no explicit `session_name` is set; falls back to the UUID prefix if neither is available. On the dashboard, an auto-generated ai-title label is capped at 24 characters; the picker shows the full title.
 - **Stale detection** — sessions idle > 30 minutes get dimmed metrics with last known values preserved. See [Session States](#session-states) for a visual example.
-- **Auto-purge** — dead session files older than 48 hours are automatically cleaned up from the temp directory.
+- **Auto-purge** — dead session snapshots older than 48 hours are automatically cleaned up from the temp directory; their history stays 8 days so WEK still counts the whole week.
 - **Release check (RLS)** — background version check against GitHub once per hour. Shows green "up to date" or blinking red "update available" in the dashboard. Disable with `CC_AIO_MON_NO_UPDATE_CHECK=1`.
 - **Menu modal** — press `m` to open the navigation hub. Quick access to all features: refresh, session switch, legend, token stats, agents fan-out, cost breakdown, Anthropic Pulse, update manager.
 - **Agents fan-out** — press `a` for a live view of the subagents / Workflow agents spawned by the watched session: active/total count, summed token usage, and a per-agent list (id, tokens, last tool) sorted by recency, refreshed while the modal is open. Press `f` to toggle an **active-only** filter that hides idle agents (a non-destructive "clear board" — nothing on disk is touched). Reads each agent's transcript under `~/.claude/projects/<proj>/<session>/subagents/agent-*.jsonl` (lazy, TTL-cached, containment-checked). When a Task or Workflow fans out across dozens of agents, you can see it happen in real time.
@@ -295,7 +295,7 @@ The ranges apply to CTX, 5HL, FBL, 7DL and CTR in the statusline and the dashboa
 | `CC_AIO_MON_REMOTE` | *(unset)* | dashboard + updater | Accepted `origin` URL for self-update (e.g. your fork) |
 | `CLAUDE_CONFIG_DIR` | *(unset)* | all | Claude Code config directory (transcripts and `.claude.json`); defaults to `~/.claude` and `~` |
 | `CC_AIO_MON_NO_UPDATE_CHECK` | *(unset)* | dashboard | Set to `1` to disable background release check |
-| `CC_AIO_MON_NO_PULSE` | *(unset)* | dashboard | Set to `1` to disable background Anthropic Pulse worker (no outbound network) |
+| `CC_AIO_MON_NO_PULSE` | *(unset)* | dashboard | Set to `1` to disable background Anthropic Pulse worker (no requests to Anthropic; for zero outbound traffic also set `CC_AIO_MON_NO_UPDATE_CHECK`) |
 
 Full reference with types and edge cases: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
@@ -317,7 +317,7 @@ export CLAUDE_STATUS_CRIT=90
 - History: append-only JSONL, written only after snapshot succeeds — keeps `.json` and `.jsonl` in sync
 - Auto-trimmed when file exceeds 1 MB (keeps last 1000 entries)
 - Stale `.tmp` files older than 60 seconds cleaned up automatically
-- Dead sessions older than 48 hours auto-purged (`.json` + `.jsonl` pair deleted)
+- Dead sessions auto-purged: the `.json` snapshot after 48 hours, the `.jsonl` history 8 days after its last write
 - Session detection: files older than 30 minutes marked as stale unless Claude Code still has the session open — metrics dimmed, `Session Inactive (Nm)` header shown with minutes-since-last-update, last known values preserved (see [Session States](#session-states))
 
 ### Security
@@ -370,18 +370,18 @@ Platform-specific troubleshooting is in the setup guides:
 ```bash
 # macOS / Linux
 cd ~/.cc-aio-mon
-python3 update.py             # check only (no changes)
+python3 update.py             # check only (fetches origin/main, no local changes)
 python3 update.py --apply     # check + git pull
 ```
 
 ```powershell
 # Windows (PowerShell)
 cd "$env:USERPROFILE\.cc-aio-mon"
-py update.py                  # check only (no changes)
+py update.py                  # check only (fetches origin/main, no local changes)
 py update.py --apply          # check + git pull
 ```
 
-The script is **read-only by default** — it shows you what would change (version, new commits, CHANGELOG preview) and only pulls when you add `--apply`. It aborts safely if your working tree is dirty, you're on a different branch, or history has diverged.
+Without `--apply` the script **leaves your working tree alone** — it fetches `origin/main` and shows you what would change (version, new commits, CHANGELOG preview) and only pulls when you add `--apply`. It aborts safely if your working tree is dirty, you're on a different branch, or history has diverged.
 
 **From inside the monitor:** you can also update without leaving the TUI — press `u` to open the update manager (current vs remote version, new commits, changelog preview, safety warnings), then `a` to apply. It runs the same `git pull --ff-only` + post-pull syntax check as `update.py --apply`; restart the monitor afterwards to load the new code.
 

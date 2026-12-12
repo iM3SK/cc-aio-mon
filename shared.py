@@ -57,7 +57,7 @@ DATA_DIR = pathlib.Path(tempfile.gettempdir()) / DATA_DIR_NAME
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 # Single source of truth for app version — imported by monitor.py, pulse.py, update.py
-VERSION = "1.20.0"
+VERSION = "1.20.2"
 
 # File-IPC contract version. Statusline writes this field on every snapshot
 # and history entry; bumped when the JSON shape changes incompatibly. Monitor's
@@ -94,12 +94,15 @@ def ensure_utf8_stdout():
 
 
 def _env_pct(name, default):
-    """Parse a percentage env var as float, fall back on empty/invalid input."""
+    """Parse a percentage env var as a finite float in 0-100; fall back on
+    empty, invalid, non-finite (nan, inf) or out-of-range input."""
     try:
         v = os.environ.get(name, "")
         if v:
-            return float(v)
-    except (ValueError, TypeError):
+            x = float(v)
+            if math.isfinite(x) and 0 <= x <= 100:
+                return x
+    except (ValueError, TypeError, OverflowError):
         pass
     return default
 
@@ -207,6 +210,15 @@ def _num(v, default=0):
     return x if math.isfinite(x) else default
 
 
+def schema_readable(d) -> bool:
+    """IPC schema gate shared by every reader: a record tagged with a
+    `_schema_version` newer than this build (possible briefly mid self-update)
+    may have an incompatible shape and is skipped. A missing or older tag stays
+    readable."""
+    sv = d.get("_schema_version") if isinstance(d, dict) else None
+    return not (isinstance(sv, int) and not isinstance(sv, bool) and sv > SCHEMA_VERSION)
+
+
 def as_dict(value) -> dict:
     """Treat an optional JSON object of the wrong type as a missing field."""
     return value if isinstance(value, dict) else {}
@@ -255,7 +267,7 @@ def load_history(sid: str, n: int = HISTORY_RATE_SAMPLES, data_dir: Optional[pat
     except OSError:
         pass
     try:
-        raw = safe_read(dd / f"{sid_s}.jsonl", HISTORY_READ_MAX)
+        raw = read_tail(dd / f"{sid_s}.jsonl", HISTORY_READ_MAX)
     finally:
         if _lf is not None:
             if _locked:
@@ -270,7 +282,7 @@ def load_history(sid: str, n: int = HISTORY_RATE_SAMPLES, data_dir: Optional[pat
     out = []
     for ln in lines[-n:]:
         entry = json_object(ln)
-        if entry is not None:
+        if entry is not None and schema_readable(entry):
             out.append(entry)
     return out
 
@@ -293,6 +305,29 @@ def safe_read(path, max_bytes: int) -> Optional[bytes]:
     if len(raw) > max_bytes:
         return None
     return raw
+
+
+def read_tail(path, max_bytes: int) -> Optional[bytes]:
+    """Bounded read of the END of a line-oriented file: at most max_bytes.
+
+    A file larger than max_bytes yields its last max_bytes with the first,
+    possibly partial line dropped, so a history file that outgrew the cap
+    still returns its newest lines instead of nothing. Returns None on OSError
+    or missing file. Same containment caveat as safe_read.
+    """
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= max_bytes:
+                fh.seek(0)
+                return fh.read(max_bytes)
+            fh.seek(size - max_bytes)
+            raw = fh.read(max_bytes)
+    except OSError:
+        return None
+    nl = raw.find(b"\n")
+    return raw[nl + 1:] if nl >= 0 else b""
 
 
 def _sanitize(s):
@@ -1164,11 +1199,10 @@ def calc_rates(hist: List[dict]) -> Tuple[Optional[float], Optional[float]]:
     hist = sorted((e for e in hist if isinstance(e, dict)), key=lambda e: _num(e.get("t"), 0))
     if len(hist) < 2:
         return None, None
-    try:
-        t0 = float(hist[0].get("t", 0))
-        t1 = float(hist[-1].get("t", 0))
-    except (TypeError, ValueError, AttributeError):
-        return None, None
+    # _num: a non-numeric, huge (float(10**400) -> OverflowError) or non-finite
+    # `t` from a corrupt history line counts as missing instead of raising.
+    t0 = _num(hist[0].get("t"), 0)
+    t1 = _num(hist[-1].get("t"), 0)
     if t0 < MIN_EPOCH or t1 < MIN_EPOCH:
         return None, None
     dt = t1 - t0

@@ -63,6 +63,20 @@ jobs:
             exit 1
           fi
 
+          # Self-update and the release indicator treat a higher remote version as
+          # new, so the bump must go up, not just change.
+          if ! python - "$base_ver" "$head_ver" <<'PY'
+          import sys
+          def key(v):
+              return tuple(int(p) for p in v.split("."))
+          base, head = sys.argv[1], sys.argv[2]
+          sys.exit(0 if not base or key(head) > key(base) else 1)
+          PY
+          then
+            echo "::error::shared.VERSION went from $base_ver to $head_ver; a release must increase it."
+            exit 1
+          fi
+
           ver_re="${head_ver//./\\.}"
           if ! grep -Eq "^## v${ver_re}([^0-9]|$)" CHANGELOG.md; then
             echo "::error::shared.VERSION is $head_ver but CHANGELOG.md has no '## v$head_ver' entry."

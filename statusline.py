@@ -30,7 +30,7 @@ import subprocess
 import sys
 import time
 
-from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, is_safe_dir, atomic_write_text,
+from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, read_tail, is_safe_dir, atomic_write_text,
                     f_tok, f_cost_value, f_cd, nonnegative_number,
                     ensure_data_dir, ensure_utf8_stdout, load_history as _shared_load_history,
                     lock_file_handle, unlock_file_handle, acquire_singleton_lock, which_abs,
@@ -691,12 +691,25 @@ def write_shared_state(data: dict):
 
 
 def _trim_history(path: pathlib.Path):
-    raw = safe_read(path, HISTORY_READ_MAX)
+    # read_tail: a file that outgrew HISTORY_READ_MAX (long lines) still yields
+    # its newest lines, so the trim always runs instead of letting it grow.
+    raw = read_tail(path, HISTORY_READ_MAX)
     if raw is None:
         return
     lines = raw.decode("utf-8", errors="replace").splitlines()
-    if len(lines) > HISTORY_TRIM_TO:
-        kept = lines[-HISTORY_TRIM_TO:]
+    # Keep at most HISTORY_TRIM_TO lines and at most half of MAX_FILE_SIZE, so
+    # long lines cannot leave the file above the trigger and re-trim every write.
+    kept = lines[-HISTORY_TRIM_TO:]
+    budget = MAX_FILE_SIZE // 2
+    size = 0
+    start = len(kept)
+    while start > 0:
+        size += len(kept[start - 1].encode("utf-8")) + 1
+        if size > budget:
+            break
+        start -= 1
+    kept = kept[start:]
+    if len(kept) < len(lines) or path.stat().st_size > len(raw):
         # FILE-IPC "Trim Policy": malformed JSON lines are dropped during the
         # trim so a torn/corrupted line cannot survive rewrites forever.
         valid = []

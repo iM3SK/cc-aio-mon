@@ -650,6 +650,44 @@ class TestTrimHistory(unittest.TestCase):
             json.loads(ln)  # every surviving line is valid JSON
         p.unlink()
 
+    def test_trims_file_over_read_cap_with_long_lines(self):
+        # F-035: lines of ~3 KiB push the file past HISTORY_READ_MAX before it
+        # reaches HISTORY_TRIM_TO lines; the trim must still shrink it.
+        import json, tempfile, pathlib
+        from statusline import _trim_history, MAX_FILE_SIZE, HISTORY_READ_MAX
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl",
+                                          delete=False, encoding="utf-8")
+        pad = "x" * 3000
+        lines = [json.dumps({"i": i, "pad": pad}) for i in range(800)]
+        tmp.write("\n".join(lines) + "\n")
+        tmp.close()
+        p = pathlib.Path(tmp.name)
+        try:
+            self.assertGreater(p.stat().st_size, HISTORY_READ_MAX)
+            _trim_history(p)
+            self.assertLessEqual(p.stat().st_size, MAX_FILE_SIZE // 2)
+            result = p.read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreater(len(result), 0)
+            self.assertEqual(json.loads(result[-1])["i"], 799)
+            for ln in result:
+                json.loads(ln)
+        finally:
+            p.unlink()
+
+    def test_small_file_under_limits_is_not_rewritten(self):
+        import tempfile, pathlib
+        from statusline import _trim_history
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl",
+                                          delete=False, encoding="utf-8")
+        tmp.write('{"i": 1}\n{"torn": \n')
+        tmp.close()
+        p = pathlib.Path(tmp.name)
+        try:
+            _trim_history(p)
+            self.assertEqual(p.read_text(encoding="utf-8"), '{"i": 1}\n{"torn": \n')
+        finally:
+            p.unlink()
+
     def test_trim_drops_recursionerror_lines(self):
         import json, tempfile, pathlib
         from statusline import _trim_history, HISTORY_TRIM_TO

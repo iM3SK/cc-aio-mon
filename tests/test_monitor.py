@@ -751,6 +751,21 @@ class TestCalcCrossSessionCosts(unittest.TestCase):
         self.assertAlmostEqual(today, 5.0, places=2)
         self.assertGreater(week, 0.0)
 
+    def test_newer_schema_lines_skipped(self):
+        import pathlib, json, time
+        from datetime import datetime
+        today_start = datetime.combine(datetime.today().date(),
+                                       datetime.min.time()).timestamp()
+        entries = [
+            json.dumps({"t": today_start - 100, "cost": {"total_cost_usd": 0.0}}),
+            json.dumps({"t": time.time(), "cost": {"total_cost_usd": 5.0},
+                        "_schema_version": shared.SCHEMA_VERSION + 1}),
+        ]
+        jl = pathlib.Path(self.tmpdir) / "sess2.jsonl"
+        jl.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        today, _week = calc_cross_session_costs()
+        self.assertEqual(today, 0.0)
+
     def test_invalid_sid_skipped(self):
         import pathlib
         jl = pathlib.Path(self.tmpdir) / "..evil.jsonl"
@@ -2613,6 +2628,14 @@ class TestListSessions(unittest.TestCase):
         self.assertTrue(f.exists())
         self.assertIn(f.stem, RESERVED_SIDS)
 
+    def test_newer_schema_snapshot_not_offered(self):
+        # F-035: load_state refuses it, so the picker must not offer it either.
+        p = pathlib.Path(self._tmp) / "newerSchema1.json"
+        p.write_text(json.dumps({"model": {"display_name": "Opus"},
+                                 "_schema_version": shared.SCHEMA_VERSION + 1}), encoding="utf-8")
+        self.assertEqual(list_sessions(), [])
+        self.assertTrue(p.exists())
+
     def test_valid_session_found(self):
         sid = "validSession123"
         p = pathlib.Path(self._tmp) / f"{sid}.json"
@@ -2679,12 +2702,57 @@ class TestListSessions(unittest.TestCase):
         h = pathlib.Path(self._tmp) / f"{sid}.jsonl"
         p.write_text('{"model": {}}', encoding="utf-8")
         h.write_text('{"t": 1}\n', encoding="utf-8")
-        # Set mtime to 49h ago
+        # Snapshot 49h old; its history is kept for the WEK window
         old_time = time.time() - 176400
         os.utime(p, (old_time, old_time))
+        os.utime(h, (old_time, old_time))
         list_sessions()
         self.assertFalse(p.exists())
+        self.assertTrue(h.exists())
+
+    def test_history_purged_after_wek_window(self):
+        import monitor
+        h = pathlib.Path(self._tmp) / "oldSession.jsonl"
+        h.write_text('{"t": 1}\n', encoding="utf-8")
+        old_time = time.time() - monitor.HISTORY_RETENTION_SEC - 60
+        os.utime(h, (old_time, old_time))
+        list_sessions()
         self.assertFalse(h.exists())
+
+    def test_history_kept_inside_wek_window(self):
+        h = pathlib.Path(self._tmp) / "weekSession.jsonl"
+        h.write_text('{"t": 1}\n', encoding="utf-8")
+        old_time = time.time() - 5 * 86400
+        os.utime(h, (old_time, old_time))
+        list_sessions()
+        self.assertTrue(h.exists())
+
+    def test_reserved_history_never_purged(self):
+        h = pathlib.Path(self._tmp) / "pulse.jsonl"
+        h.write_text('{"t": 1}\n', encoding="utf-8")
+        old_time = time.time() - 30 * 86400
+        os.utime(h, (old_time, old_time))
+        list_sessions()
+        self.assertTrue(h.exists())
+
+    def test_wek_counts_session_ended_three_days_ago(self):
+        import json
+        import monitor
+        sid = "endedSession"
+        p = pathlib.Path(self._tmp) / f"{sid}.json"
+        h = pathlib.Path(self._tmp) / f"{sid}.jsonl"
+        t0 = time.time() - 3 * 86400
+        p.write_text('{"model": {}}', encoding="utf-8")
+        h.write_text(json.dumps({"t": t0, "cost": {"total_cost_usd": 1.0}}) + "\n"
+                     + json.dumps({"t": t0 + 60, "cost": {"total_cost_usd": 3.5}}) + "\n",
+                     encoding="utf-8")
+        os.utime(p, (t0 + 60, t0 + 60))
+        os.utime(h, (t0 + 60, t0 + 60))
+        list_sessions()
+        self.assertFalse(p.exists())
+        _today, week = monitor.calc_cross_session_costs()
+        self.assertAlmostEqual(week, 2.5)
+
 
     def test_recent_session_not_purged(self):
         import monitor
@@ -2694,6 +2762,29 @@ class TestListSessions(unittest.TestCase):
         result = list_sessions()
         self.assertTrue(p.exists())
         self.assertEqual(len(result), 1)
+
+
+class TestCliSessionStale(unittest.TestCase):
+
+    def test_old_snapshot_is_stale_when_picked(self):
+        import monitor
+        with patch.object(monitor.transcripts, "live_session_ids", return_value=frozenset()):
+            self.assertTrue(monitor._cli_session_stale("s1", 1000.0, 1000.0 + 3600))
+
+    def test_fresh_snapshot_is_live(self):
+        import monitor
+        with patch.object(monitor.transcripts, "live_session_ids", return_value=frozenset()):
+            self.assertFalse(monitor._cli_session_stale("s1", 1000.0, 1000.0 + 60))
+
+    def test_missing_snapshot_is_stale(self):
+        import monitor
+        with patch.object(monitor.transcripts, "live_session_ids", return_value=frozenset()):
+            self.assertTrue(monitor._cli_session_stale("s1", 0, 1000.0))
+
+    def test_listed_live_session_is_never_stale(self):
+        import monitor
+        with patch.object(monitor.transcripts, "live_session_ids", return_value=frozenset({"s1"})):
+            self.assertFalse(monitor._cli_session_stale("s1", 1000.0, 1000.0 + 3600))
 
 
 # ---------------------------------------------------------------------------

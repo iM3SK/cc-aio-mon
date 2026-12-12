@@ -1,8 +1,8 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.20.0
+# FILE-IPC CONTRACT: cc-aio-mon v1.20.2
 
 **Status**: Active  
-**Version**: 1.19.1 (`SCHEMA_VERSION` = 1)\
-**Last Updated**: 2026-11-13\
+**Version**: 1.20.2 (`SCHEMA_VERSION` = 1)\
+**Last Updated**: 2026-12-12\
 **Source Truth**: `shared.py`, `statusline.py`, `monitor.py`, `transcripts.py`, `pulse.py`
 
 See also: [ARCHITECTURE.md](ARCHITECTURE.md) for module overview, [RELEASE.md](RELEASE.md) for release process.
@@ -380,7 +380,8 @@ it).
 **Trim Policy** (`statusline.py`):
 
 - **Trigger**: File size > 1 MB (`MAX_FILE_SIZE`)
-- **Trim target**: Last 1000 lines (`HISTORY_TRIM_TO`)
+- **Read**: the last 2 MB (`HISTORY_READ_MAX`, `shared.read_tail`); a larger file still yields its newest whole lines
+- **Trim target**: Last 1000 lines (`HISTORY_TRIM_TO`), at most `MAX_FILE_SIZE // 2` bytes
 - **Atomic rewrite**: Temp file → replace (same pattern as snapshot)
 - **Malformed line handling**: Lines that fail `json.loads()` are silently dropped during trim
 - **Best-effort**: OSError during trim is caught; original file left alone
@@ -405,14 +406,14 @@ def load_history(sid, n=HISTORY_RATE_SAMPLES, data_dir=None):
         return []
     if not is_safe_dir(dd):
         return []
-    raw = safe_read(dd / f"{sid_s}.jsonl", HISTORY_READ_MAX)
+    raw = read_tail(dd / f"{sid_s}.jsonl", HISTORY_READ_MAX)
     if raw is None:
         return []
     lines = raw.splitlines()
     out = []
     for ln in lines[-n:]:
         entry = json_object(ln)
-        if entry is not None:
+        if entry is not None and schema_readable(entry):
             out.append(entry)
     return out
 ```
@@ -420,7 +421,7 @@ def load_history(sid, n=HISTORY_RATE_SAMPLES, data_dir=None):
 **Bounded Read**: `HISTORY_READ_MAX = MAX_FILE_SIZE * 2 = 2 MB`
 
 - Protects against unbounded file growth (e.g., TOCTOU race where file is resized between stat and read)
-- Returns `None` if file exceeds 2 MB
+- `shared.read_tail` reads at most the last 2 MB; for a larger file the first, possibly partial line is dropped, so the newest records stay readable
 
 **Encoding**: UTF-8 strict per record. An undecodable line is skipped; later valid records remain readable.
 
@@ -610,7 +611,7 @@ Monitor does not read this file; it is for manual post-mortem inspection by the 
 
 ### Purpose
 
-Enforce mutual exclusion across two writers: at most one interactive `monitor.py` process at a time, AND `update.py --apply` cannot run while monitor.py is live (it acquires the same lock). `monitor.py --list` mode is exempt (read-only, no lock required).
+Enforce mutual exclusion across two writers: at most one interactive `monitor.py` process at a time, AND `update.py --apply` cannot run while monitor.py is live (it acquires the same lock). `monitor.py --list` mode is exempt (one-shot, no lock required; it still runs the retention purge of `list_sessions()`).
 
 ### Full Path
 
@@ -714,11 +715,15 @@ User can inspect: `cat $TMPDIR/claude-aio-monitor/monitor.lock` to see which pro
 
 ### Lock Semantics for `--list` Mode
 
-`--list` is a read-only operation (prints sessions, exits). Bypasses lock acquisition:
+`--list` prints sessions and exits. It does not change any live session data,
+but `list_sessions()` applies the same retention purge as the interactive
+monitor: orphan `*.tmp` older than 60 s, snapshots past `DEAD_SESSION_TTL`,
+histories past `HISTORY_RETENTION_SEC` and snapshots without a model name older
+than 1 h are deleted. Bypasses lock acquisition:
 
 ```python
 if ensure_data_dir(DATA_DIR):
-    sessions = list_sessions()  # read-only; no lock
+    sessions = list_sessions()  # retention purge, then listing; no lock
 ```
 
 Multiple `--list` invocations can run concurrently with monitor or each other.
@@ -782,7 +787,7 @@ Multiple `--list` invocations can run concurrently with monitor or each other.
 Monitor reads via `dict.get("_schema_version")` → defaults to `None` if absent:
 - Pre-v1.10 snapshots (no `_schema_version` field) are tolerated
 - Unknown fields in snapshots are silently ignored (defensive dict.get)
-- Unknown future `_schema_version` values **are gated**: `monitor.load_state()` returns `None` for snapshots tagged with an int `_schema_version` greater than this build's `SCHEMA_VERSION` (UI shows "no data" until the monitor restarts post-update)
+- Unknown future `_schema_version` values **are gated** in every reader through `shared.schema_readable()` (or the same inline check): `monitor.load_state()` returns `None` for such a snapshot (UI shows "no data" until the monitor restarts post-update); `list_sessions()` does not offer it in the picker; `shared.load_history()` and `calc_cross_session_costs()` skip such history lines; the rate-limit readers skip such records
 
 ### Breaking Shape Changes
 
@@ -833,8 +838,8 @@ No deprecated fields yet. When a field is retired:
 
 | File | Purpose | Writer(s) | Reader(s) | Atomicity | Lifetime |
 |---|---|---|---|---|---|
-| `<sid>.json` | Session snapshot | statusline | monitor | Atomic replace | Marked inactive after 30 min idle; purged with its history after 48 h |
-| `<sid>.jsonl` | Session history | statusline | statusline (rates), monitor (trends) | Atomic trim; non-atomic append | Trimmed to 1000 lines @ 1 MB |
+| `<sid>.json` | Session snapshot | statusline | monitor | Atomic replace | Marked inactive after 30 min idle; purged after 48 h |
+| `<sid>.jsonl` | Session history | statusline | statusline (rates), monitor (trends) | Atomic trim; non-atomic append | Trimmed to 1000 lines @ 1 MB; purged 8 days after its last write (7-day WEK window + 1 day), so it outlives its snapshot |
 | `pulse.jsonl` | API stability log (persistence only — monitor displays from in-memory `get_pulse_snapshot()`) | pulse.py (worker) | pulse.py (startup seed), external tools | Atomic trim; non-atomic append | Trimmed to 500 lines @ 1 MB; startup cleanup drops >24h entries |
 | `monitor-crash.log` | Crash traceback | monitor (excepthook) | User (post-mortem) | None (diagnostic only) | Rotated to `.log.1` on every crash (v1.12.2+); size guard still applies for non-crash callers |
 | `monitor.lock` | Singleton lock | monitor | monitor (check at startup) | Atomic fcntl/msvcrt | Process lifetime; auto-released on exit |
@@ -901,6 +906,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.20.0\
+**Document Version**: 1.20.2\
 **Last Verified**: 2026-11-13  
 **Status**: Production
