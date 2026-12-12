@@ -3,6 +3,14 @@
 ## v1.20.2 — 2026-12-12
 
 **Bug fixes:**
+- **Picking a session that already ended no longer shows it as live.** A CLI
+  session is now inactive 30 minutes after its last snapshot write, not 30
+  minutes after the monitor opened it, so it no longer raises warnings as if
+  it were running (`monitor._cli_session_stale`).
+- **WEK counts the whole week again.** A dead session's snapshot is still
+  purged after 48 hours, but its history now stays until it can no longer
+  reach the rolling 7-day window (8 days after its last write). Before, WEK
+  lost every session that ended more than 48 hours ago.
 - **Long history lines no longer stop trimming and rates.** A session history
   that outgrew the 2 MB read cap was skipped whole, so it grew without bound
   and BRN/CTR stayed empty. Reads now take the newest 2 MB (`shared.read_tail`)
@@ -26,21 +34,7 @@ they change; environment catalog fixed (`CC_MON_DESKTOP_CTX`, `PATH`,
 `PATHEXT`, `SystemRoot`); snapshot vs. history `t`; release-smoke trigger,
 CI matrix and fast-forward direction in RELEASE.md.
 
-**Tests:** 1060 passing (+11).
-
-## v1.20.1 — 2026-12-12
-
-**Bug fixes:**
-- **Picking a session that already ended no longer shows it as live.** A CLI
-  session is now inactive 30 minutes after its last snapshot write, not 30
-  minutes after the monitor opened it, so it no longer raises warnings as if
-  it were running (`monitor._cli_session_stale`).
-- **WEK counts the whole week again.** A dead session's snapshot is still
-  purged after 48 hours, but its history now stays until it can no longer
-  reach the rolling 7-day window (8 days after its last write). Before, WEK
-  lost every session that ended more than 48 hours ago.
-
-**Tests:** 1049 passing (+8).
+**Tests:** 1060 passing (+19).
 
 ## v1.20.0 — 2026-11-23
 
