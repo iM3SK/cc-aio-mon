@@ -111,7 +111,7 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 - **Responsive layout** — statusline drops right segments for narrow terminals. Dashboard compresses sections automatically.
 - **Multi-session** — auto-detects CLI sessions via temp files and desktop app sessions via their transcripts. Scrolling two-section picker (CLI / desktop app) for multiple sessions. Press `s` to switch anytime. The picker and dashboard header show Claude Code's auto-generated session title (`ai-title` records in the transcript) when no explicit `session_name` is set; falls back to the UUID prefix if neither is available. On the dashboard, an auto-generated ai-title label is capped at 24 characters; the picker shows the full title.
 - **Stale detection** — sessions idle > 30 minutes get dimmed metrics with last known values preserved. See [Session States](#session-states) for a visual example.
-- **Auto-purge** — dead session files older than 48 hours are automatically cleaned up from the temp directory.
+- **Auto-purge** — dead session snapshots older than 48 hours are automatically cleaned up from the temp directory; their history stays 8 days so WEK still counts the whole week.
 - **Release check (RLS)** — background version check against GitHub once per hour. Shows green "up to date" or blinking red "update available" in the dashboard. Disable with `CC_AIO_MON_NO_UPDATE_CHECK=1`.
 - **Menu modal** — press `m` to open the navigation hub. Quick access to all features: refresh, session switch, legend, token stats, agents fan-out, cost breakdown, Anthropic Pulse, update manager.
 - **Agents fan-out** — press `a` for a live view of the subagents / Workflow agents spawned by the watched session: active/total count, summed token usage, and a per-agent list (id, tokens, last tool) sorted by recency, refreshed while the modal is open. Press `f` to toggle an **active-only** filter that hides idle agents (a non-destructive "clear board" — nothing on disk is touched). Reads each agent's transcript under `~/.claude/projects/<proj>/<session>/subagents/agent-*.jsonl` (lazy, TTL-cached, containment-checked). When a Task or Workflow fans out across dozens of agents, you can see it happen in real time.
@@ -317,7 +317,7 @@ export CLAUDE_STATUS_CRIT=90
 - History: append-only JSONL, written only after snapshot succeeds — keeps `.json` and `.jsonl` in sync
 - Auto-trimmed when file exceeds 1 MB (keeps last 1000 entries)
 - Stale `.tmp` files older than 60 seconds cleaned up automatically
-- Dead sessions older than 48 hours auto-purged (`.json` + `.jsonl` pair deleted)
+- Dead sessions auto-purged: the `.json` snapshot after 48 hours, the `.jsonl` history 8 days after its last write
 - Session detection: files older than 30 minutes marked as stale unless Claude Code still has the session open — metrics dimmed, `Session Inactive (Nm)` header shown with minutes-since-last-update, last known values preserved (see [Session States](#session-states))
 
 ### Security

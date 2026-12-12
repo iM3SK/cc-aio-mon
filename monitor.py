@@ -60,7 +60,7 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     char_width, ellipsize as _ellipsize, is_safe_dir, ensure_data_dir, ensure_utf8_stdout, run_git,
                     load_history as _shared_load_history,
                     _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_AGGREGATE_MAX, TRANSCRIPT_MAX_BYTES,
-                    SECONDS_1H, SECONDS_1D,
+                    SECONDS_1H, SECONDS_1D, SECONDS_7D,
                     HISTORY_RATE_SAMPLES,
                     WARN_PCT, CRIT_PCT,
                     DATA_DIR, VERSION, SCHEMA_VERSION,
@@ -801,6 +801,18 @@ def sep(w):
 # ---------------------------------------------------------------------------
 
 
+def _cli_session_stale(sid, snap_mtime, now):
+    """CLI session staleness follows the snapshot's mtime, so picking a session
+    that ended long ago does not show it as live; a snapshot that disappeared
+    (purged) is stale as well. A session Claude Code still lists is never stale."""
+    idle = not snap_mtime or (now - snap_mtime) > transcripts.STALE_THRESHOLD
+    return idle and sid not in transcripts.live_session_ids()
+
+
+# Session history outlives its snapshot until it can no longer change WEK.
+HISTORY_RETENTION_SEC = SECONDS_7D + SECONDS_1D
+
+
 def list_sessions():
     if not DATA_DIR.exists() or not is_safe_dir(DATA_DIR):
         return []
@@ -812,7 +824,9 @@ def list_sessions():
                 tmp.unlink(missing_ok=True)
         except OSError:
             pass
-    # Auto-purge dead sessions older than 48h (.json + .jsonl pair)
+    # Auto-purge dead sessions: the snapshot after 48h; its history only once
+    # it can no longer reach the rolling 7-day WEK window (plus a day of margin
+    # for DST), so WEK still counts sessions that ended 2-7 days ago.
     for f in DATA_DIR.glob("*.json"):
         sid = f.stem
         if sid in RESERVED_SIDS or not _SID_RE.match(sid):
@@ -820,8 +834,15 @@ def list_sessions():
         try:
             if now - f.stat().st_mtime > transcripts.DEAD_SESSION_TTL:
                 f.unlink(missing_ok=True)
-                hist = DATA_DIR / f"{sid}.jsonl"
-                hist.unlink(missing_ok=True)
+        except OSError:
+            pass
+    for h in DATA_DIR.glob("*.jsonl"):
+        sid = h.stem
+        if sid in RESERVED_SIDS or not _SID_RE.match(sid):
+            continue
+        try:
+            if now - h.stat().st_mtime > HISTORY_RETENTION_SEC:
+                h.unlink(missing_ok=True)
         except OSError:
             pass
     sessions = []
@@ -3108,7 +3129,7 @@ def main():
     _set_update_result(None)
     _render_errors = 0
     last_mt = 0
-    last_seen = 0  # monotonic timestamp of last successful data load
+    last_snap_mt = 0  # wall-clock mtime of the session snapshot at the last data load
     last_data = None
     last_fable = None
     last_size = (0, 0)
@@ -3178,7 +3199,6 @@ def main():
                 # Menu modal: dispatch key or close
                 if k == "r":
                     last_mt = 0
-                    last_seen = time.monotonic()
                 elif k == "s":
                     picker_sel = sid
                     sid = None
@@ -3186,7 +3206,7 @@ def main():
                     force_picker = True
                     last_data = None
                     last_mt = 0
-                    last_seen = 0
+                    last_snap_mt = 0
                     last_hist_mt = 0
                     last_hist = []
                 elif k == "l":
@@ -3216,7 +3236,6 @@ def main():
             # ── Global handlers ──
             elif k == "r":
                 last_mt = 0
-                last_seen = time.monotonic()
             elif k == "s":
                 picker_sel = sid
                 sid = None
@@ -3224,7 +3243,7 @@ def main():
                 force_picker = True
                 last_data = None
                 last_mt = 0
-                last_seen = 0
+                last_snap_mt = 0
                 last_hist_mt = 0
                 last_hist = []
             elif k == "m":
@@ -3335,7 +3354,6 @@ def main():
                         and not force_picker):
                     sid = order[0]["id"]
                     sid_path = order[0].get("path")
-                    last_seen = time.monotonic()
                 elif not order:
                     flush(render_picker([], cols, rows), cols)
                     time.sleep(tick)
@@ -3365,7 +3383,6 @@ def main():
                         sid = order[cur]["id"]
                         sid_path = order[cur].get("path")
                         force_picker = False
-                        last_seen = time.monotonic()
                     else:
                         flush(render_picker(sessions, cols, rows, desktop, picker_sel), cols)
                         time.sleep(tick)
@@ -3380,6 +3397,7 @@ def main():
                     mt = jp.stat().st_mtime
                 except OSError:
                     mt = 0
+                last_snap_mt = mt
                 if sid_path is not None and mt > 0:
                     # A statusline snapshot appeared (e.g. --session started
                     # before the CLI's first event): it beats the estimate.
@@ -3402,7 +3420,6 @@ def main():
                     if d:
                         last_data = d
                         last_mt = mt
-                        last_seen = time.monotonic()
                     elif mt == 0:
                         last_mt = 0
 
@@ -3428,8 +3445,7 @@ def main():
                     # Always replace (even []) so BRN/CTR don't stay stale when jsonl is cleared/truncated
                     last_hist = load_history(sid)
                     last_hist_mt = hmt
-                is_stale = (bool(last_seen) and (time.monotonic() - last_seen) > transcripts.STALE_THRESHOLD
-                            and sid not in transcripts.live_session_ids())
+                is_stale = _cli_session_stale(sid, last_snap_mt, time.time())
             # A-P2-1: release-check trigger lives in the event loop, not in
             # render_frame. _rls_maybe_check is rate-limited internally
             # (_RLS_TTL) so per-tick invocation here is cheap.

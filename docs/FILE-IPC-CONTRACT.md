@@ -1,4 +1,4 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.20.0
+# FILE-IPC CONTRACT: cc-aio-mon v1.20.1
 
 **Status**: Active  
 **Version**: 1.19.1 (`SCHEMA_VERSION` = 1)\
@@ -833,8 +833,8 @@ No deprecated fields yet. When a field is retired:
 
 | File | Purpose | Writer(s) | Reader(s) | Atomicity | Lifetime |
 |---|---|---|---|---|---|
-| `<sid>.json` | Session snapshot | statusline | monitor | Atomic replace | Marked inactive after 30 min idle; purged with its history after 48 h |
-| `<sid>.jsonl` | Session history | statusline | statusline (rates), monitor (trends) | Atomic trim; non-atomic append | Trimmed to 1000 lines @ 1 MB |
+| `<sid>.json` | Session snapshot | statusline | monitor | Atomic replace | Marked inactive after 30 min idle; purged after 48 h |
+| `<sid>.jsonl` | Session history | statusline | statusline (rates), monitor (trends) | Atomic trim; non-atomic append | Trimmed to 1000 lines @ 1 MB; purged 8 days after its last write (7-day WEK window + 1 day), so it outlives its snapshot |
 | `pulse.jsonl` | API stability log (persistence only — monitor displays from in-memory `get_pulse_snapshot()`) | pulse.py (worker) | pulse.py (startup seed), external tools | Atomic trim; non-atomic append | Trimmed to 500 lines @ 1 MB; startup cleanup drops >24h entries |
 | `monitor-crash.log` | Crash traceback | monitor (excepthook) | User (post-mortem) | None (diagnostic only) | Rotated to `.log.1` on every crash (v1.12.2+); size guard still applies for non-crash callers |
 | `monitor.lock` | Singleton lock | monitor | monitor (check at startup) | Atomic fcntl/msvcrt | Process lifetime; auto-released on exit |
@@ -901,6 +901,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.20.0\
+**Document Version**: 1.20.1\
 **Last Verified**: 2026-11-13  
 **Status**: Production
