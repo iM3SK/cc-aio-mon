@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.21.1 — 2026-12-13
+
+**Bug fixes:**
+- **CTX shows the tokens actually in the context** (#140). Claude Code
+  v2.1.336+ sends `used_percentage` as a share of the auto-compact window
+  (about 400k on a 1M model), and the token count was that percentage of the
+  full `context_window_size`: 60.3k tokens showed as `150k/1M`. The statusline
+  and the dashboard now count the input side of the last request
+  (`current_usage`), then `total_input_tokens`; the percentage stays the value
+  Claude Code sends. Older Claude Code versions without these fields keep the
+  previous estimate.
+
+**Internal:**
+- `shared.context_tokens()` gives the token count for both the statusline CTX
+  segment and the dashboard CTX line.
+
+**Tests:** 1082 passing (+9).
+
 ## v1.21.0 — 2026-12-13
 
 **Statusline — effort segment (EFF):**

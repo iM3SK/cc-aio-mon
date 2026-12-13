@@ -1950,6 +1950,47 @@ class TestResolveProject(unittest.TestCase):
         self.assertLessEqual(width, shared.PROJECT_LABEL_MAX)
 
 
+class TestContextTokens(unittest.TestCase):
+
+    # Issue #140: Claude Code v2.1.336+ on a 1M model, auto-compact window 400k.
+    ISSUE_140 = {"total_input_tokens": 60256, "total_output_tokens": 16,
+                 "context_window_size": 1000000, "used_percentage": 15,
+                 "remaining_percentage": 85,
+                 "current_usage": {"input_tokens": 2, "output_tokens": 16,
+                                   "cache_creation_input_tokens": 510,
+                                   "cache_read_input_tokens": 59744}}
+
+    def test_input_side_of_current_usage_not_percentage(self):
+        self.assertEqual(shared.context_tokens(self.ISSUE_140), 60256)
+
+    def test_output_tokens_not_counted(self):
+        cw = {"current_usage": {"input_tokens": 100, "output_tokens": 5000}}
+        self.assertEqual(shared.context_tokens(cw), 100)
+
+    def test_total_input_tokens_when_usage_missing_or_zero(self):
+        for usage in (None, {}, {"input_tokens": 0, "cache_read_input_tokens": 0}):
+            with self.subTest(usage=usage):
+                cw = {"total_input_tokens": 60256, "context_window_size": 1000000,
+                      "used_percentage": 15, "current_usage": usage}
+                self.assertEqual(shared.context_tokens(cw), 60256)
+
+    def test_percentage_fallback_for_older_claude_code(self):
+        cw = {"used_percentage": 42, "context_window_size": 200000}
+        self.assertEqual(shared.context_tokens(cw), 84000)
+
+    def test_fallback_clamps_percentage(self):
+        self.assertEqual(shared.context_tokens({"used_percentage": 150, "context_window_size": 200000}), 200000)
+        self.assertEqual(shared.context_tokens({"used_percentage": -5, "context_window_size": 200000}), 0)
+
+    def test_malformed_values_count_as_missing(self):
+        for cw in (None, [], "x", {}, {"current_usage": "x"},
+                   {"current_usage": {"input_tokens": -5, "cache_read_input_tokens": True}},
+                   {"current_usage": {"input_tokens": float("nan")}, "total_input_tokens": "abc"},
+                   {"total_input_tokens": float("inf"), "context_window_size": None}):
+            with self.subTest(cw=cw):
+                self.assertEqual(shared.context_tokens(cw), 0)
+
+
 class TestEffortLevel(unittest.TestCase):
 
     def test_reads_level(self):
