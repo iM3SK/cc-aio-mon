@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/github/license/iM3SK/cc-aio-mon)](LICENSE.md)
 [![Runtime dependencies: stdlib only](https://img.shields.io/badge/runtime%20deps-stdlib%20only-blue)](#requirements)
 [![Tests](https://github.com/iM3SK/cc-aio-mon/actions/workflows/tests.yml/badge.svg?branch=main&event=push)](https://github.com/iM3SK/cc-aio-mon/actions/workflows/tests.yml)
-[![CodeQL](https://github.com/iM3SK/cc-aio-mon/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/iM3SK/cc-aio-mon/actions/workflows/github-code-scanning/codeql)
+[![CodeQL](https://github.com/iM3SK/cc-aio-mon/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/iM3SK/cc-aio-mon/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/iM3SK/cc-aio-mon/badge)](https://scorecard.dev/viewer/?uri=github.com/iM3SK/cc-aio-mon)
 [![Bandit scan](https://github.com/iM3SK/cc-aio-mon/actions/workflows/bandit.yml/badge.svg?branch=main&event=push)](https://github.com/iM3SK/cc-aio-mon/actions/workflows/bandit.yml)
 
