@@ -57,7 +57,7 @@ DATA_DIR = pathlib.Path(tempfile.gettempdir()) / DATA_DIR_NAME
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 # Single source of truth for app version — imported by monitor.py, pulse.py, update.py
-VERSION = "1.21.0"
+VERSION = "1.21.1"
 
 # File-IPC contract version. Statusline writes this field on every snapshot
 # and history entry; bumped when the JSON shape changes incompatibly. Monitor's
@@ -381,6 +381,30 @@ def nonnegative_number(value):
     except (TypeError, ValueError, OverflowError):
         return None
     return number if 0 <= number < float("inf") else None
+
+
+_CONTEXT_USAGE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def context_tokens(cw) -> int:
+    """Tokens in the session's context window, from a statusline
+    `context_window` object. Claude Code v2.1.336+ sends `used_percentage` as
+    a share of the auto-compact window (about 400k on a 1M model), so
+    `used_percentage × context_window_size` overstates the context. The count
+    comes from the last request's input side (`current_usage`), then
+    `total_input_tokens`; only when both are missing or zero does it fall back
+    to the percentage of `context_window_size` (older Claude Code)."""
+    cw = as_dict(cw)
+    usage = as_dict(cw.get("current_usage"))
+    used = sum(nonnegative_number(usage.get(k)) or 0 for k in _CONTEXT_USAGE_KEYS)
+    if used > 0:
+        return int(used)
+    total_in = nonnegative_number(cw.get("total_input_tokens"))
+    if total_in:
+        return int(total_in)
+    size = nonnegative_number(cw.get("context_window_size")) or 0
+    pct = max(0.0, min(100.0, _num(cw.get("used_percentage"))))
+    return int(size * pct / 100)
 
 
 def f_cost_value(value):

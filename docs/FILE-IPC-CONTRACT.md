@@ -1,4 +1,4 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.21.0
+# FILE-IPC CONTRACT: cc-aio-mon v1.21.1
 
 **Status**: Active  
 **Version**: 1.20.2 (`SCHEMA_VERSION` = 1)\
@@ -194,10 +194,10 @@ def load_state(sid):
 | `model.id` | str | CC | Internal model ID, e.g. "claude-opus-4-1-20250805"; drives cost-estimate pricing |
 | `context_window` | dict | CC | `{context_window_size: int, used_percentage: 0–100, ...}` |
 | `context_window.context_window_size` | int | CC | Total context tokens available (e.g., 200000) |
-| `context_window.used_percentage` | float | CC | 0–100; monitor displays as "CTX NN%" |
+| `context_window.used_percentage` | float | CC | 0–100; monitor displays as "CTX NN%". Since Claude Code v2.1.336 a share of the auto-compact window (of `context_window_size` when auto-compact is off), so the CTX token count comes from `shared.context_tokens()`, not from this value |
 | `context_window.total_input_tokens` | int | CC | Input tokens of the current context; `render_cost_breakdown` shows it as `CIN:` |
 | `context_window.total_output_tokens` | int | CC | Output tokens of the current context; shown as `COUT:` |
-| `context_window.current_usage` | dict | CC | Last request: `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (dashboard INP/OUT/CRD/CWR, cost modal LAST REQUEST) |
+| `context_window.current_usage` | dict | CC | Last request: `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (dashboard INP/OUT/CRD/CWR, cost modal LAST REQUEST); its input side is the CTX token count (`shared.context_tokens()`) |
 | `cost` | dict | CC | `{total_cost_usd: float, ...}` |
 | `cost.total_cost_usd` | float | CC | USD spent in this session (cumulative) |
 | `cost.total_duration_ms` / `cost.total_api_duration_ms` | float | CC | Wall-clock and API time; dashboard DUR and APR |
@@ -906,6 +906,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.21.0\
+**Document Version**: 1.21.1\
 **Last Verified**: 2026-11-13  
 **Status**: Production

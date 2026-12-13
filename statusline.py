@@ -41,7 +41,7 @@ from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sani
                     read_fable_weekly, fable_display_state, FABLE_REFRESH_SEC, FABLE_SETTINGS_STEM,
                     STALE_DIM_SEC,
                     projects_config_path, load_projects_config, resolve_project,
-                    effort_level,
+                    effort_level, context_tokens,
                     R, B, C_RED, C_GRN, C_YEL, C_DIM, C_MUT, C_WHT, C_LABEL, C_MONEY)
 
 
@@ -165,7 +165,7 @@ def seg_ctx(data):
     cw = as_dict(data.get("context_window"))
     pct = round(max(0.0, min(100.0, _num(cw.get("used_percentage")))))
     total = _num(cw.get("context_window_size"), 0)
-    used = int(total * pct / 100) if total else 0
+    used = context_tokens(cw) if total else 0
     c = level_color(pct)
     tok = f" {C_MUT}{f_tok(used)}/{f_tok(int(total))}{R}" if total else ""
     text = f"{C_LABEL}{B}CTX{R} {c}{pct}%{R}{tok}"

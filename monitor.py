@@ -65,7 +65,7 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     WARN_PCT, CRIT_PCT,
                     DATA_DIR, VERSION, SCHEMA_VERSION,
                     RESERVED_SIDS, strip_context_suffix, compact_context_suffix,
-                    badge_context_suffix, effort_level,
+                    badge_context_suffix, effort_level, context_tokens,
                     check_syntax_after_pull, verify_origin_remote,
                     git_current_branch, git_tracked_changes, git_ahead_behind, git_remote_version,
                     git_new_commits, git_remote_changelog_entry, git_head_commit, git_pull_ff_only,
@@ -1207,7 +1207,6 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
 
     cw = as_dict(data.get("context_window"))
     ctx_pct = round(max(0.0, min(100.0, _num(cw.get("used_percentage")))), 1)  # F-25 / CORRECTNESS-005: clamp [0,100]
-    ctx_total = _num(cw.get("context_window_size"), 0)
     usage = as_dict(cw.get("current_usage"))
 
     # rate_limits override: the event loop passes the account-wide freshest value
@@ -1316,7 +1315,7 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     buf.append(sep(SW))
 
     # ── CTX ──
-    ctx_used = int(ctx_total * ctx_pct / 100) if ctx_total else 0
+    ctx_used = context_tokens(cw)
     buf.append(f"{c(C_LABEL)}{B}CTX{R} {mkbar(ctx_pct, c(level_color(ctx_pct)))}")
     warn = f" {c(C_RED)}{B}!CTX>{int(CRIT_PCT)}%{R}" if ctx_pct >= CRIT_PCT else ""
     if any([inp, out]):

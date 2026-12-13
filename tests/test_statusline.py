@@ -152,6 +152,26 @@ class TestSegCtx(unittest.TestCase):
         self.assertNotIn("-5%", plain)
 
 
+class TestSegCtxTokens(unittest.TestCase):
+
+    # Issue #140: Claude Code v2.1.336+ on a 1M model, auto-compact window 400k.
+    ISSUE_140 = {"total_input_tokens": 60256, "total_output_tokens": 16,
+                 "context_window_size": 1000000, "used_percentage": 15,
+                 "remaining_percentage": 85,
+                 "current_usage": {"input_tokens": 2, "output_tokens": 16,
+                                   "cache_creation_input_tokens": 510,
+                                   "cache_read_input_tokens": 59744}}
+
+    def test_issue_140_shows_tokens_in_context(self):
+        text, vl = seg_ctx({"context_window": self.ISSUE_140})
+        self.assertEqual(_ANSI_RE.sub("", text), "CTX 15% 60.3k/1M")
+        self.assertEqual(vl, _vlen(text))
+
+    def test_older_claude_code_without_usage_keeps_percentage_estimate(self):
+        text, _ = seg_ctx({"context_window": {"used_percentage": 42, "context_window_size": 200000}})
+        self.assertEqual(_ANSI_RE.sub("", text), "CTX 42% 84.0k/200k")
+
+
 class TestSeg5hl(unittest.TestCase):
 
     def test_renders_5hl_label_with_consistent_vlen(self):

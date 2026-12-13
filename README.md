@@ -146,7 +146,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 | **CHR** | Cache hit rate: cache read / (input + cache read + cache write) | 0-100% | dashboard |
 | **PRJ** | Project the session works in — folder name or your own label from a config file; off until you create the file (see below) | — | statusline |
 | **EFF** | Effort level of the session (`low` … `max`), as sent by Claude Code; hidden when it sends none | — | statusline (dashboard: settings line) |
-| **CTX** | Context window usage | 0-100% | statusline + dashboard |
+| **CTX** | Context window usage: the percentage Claude Code sends (since v2.1.336 a share of the auto-compact window, about 400k on a 1M model) and the tokens in the context | 0-100% | statusline + dashboard |
 | **CCH** | Prompt-cache countdown — time until the cached conversation goes cold (shown from 50 min down), then `cold` + the tokens the next message re-caches; Claude Code v2.1.251+ (see below) | — | statusline |
 | **5HL** | 5-hour rate limit usage + reset countdown (`→ 2h 15m`) | 0-100% | statusline + dashboard |
 | **FBL** | Fable weekly pool usage + reset countdown — shown only on plans that have the pool; read from Claude Code's cached `/usage` data (see below) | 0-100% | statusline + dashboard |

@@ -365,6 +365,19 @@ class TestDashboardColorRoles(unittest.TestCase):
         line = self._line(self._frame(context_window=cw), "CHR")
         self.assertIn(C_RED, line)
 
+    def test_ctx_tokens_come_from_context_not_percentage(self):
+        # Issue #140: 15 % of the auto-compact window, 60.3k tokens, 1M window.
+        cw = {"total_input_tokens": 60256, "context_window_size": 1000000,
+              "used_percentage": 15,
+              "current_usage": {"input_tokens": 2, "output_tokens": 16,
+                                "cache_creation_input_tokens": 510,
+                                "cache_read_input_tokens": 59744}}
+        buf = self._frame(context_window=cw)
+        plain = [_ANSI_RE.sub("", ln) for ln in buf]
+        i = next(n for n, ln in enumerate(plain) if ln.startswith("CTX"))
+        self.assertIn("60.3k", plain[i + 1])
+        self.assertNotIn("150.0k", plain[i + 1])
+
     def test_high_cache_hit_rate_is_green(self):
         cw = {"used_percentage": 42, "context_window_size": 200000,
               "current_usage": {"cache_read_input_tokens": 9000,
