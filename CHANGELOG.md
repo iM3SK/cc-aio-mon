@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.21.0 — 2026-12-03
+## v1.21.0 — 2026-12-13
 
 **Statusline — effort segment (EFF):**
 - **`EFF` shows the session's effort level** (`EFF high`) right after the
