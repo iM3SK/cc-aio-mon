@@ -111,8 +111,16 @@ main is branch-protected — land the release via PR (docs/RELEASE.md Section 5)
   git push origin release/v$VERSION
   gh pr create --fill --base main
   gh pr merge --squash --delete-branch
-  # wait for release-smoke on main to pass BEFORE tagging (Section 5, step 4)
-  gh run watch "\$(gh run list --workflow=release-smoke.yml --branch=main --limit=1 --json databaseId --jq '.[0].databaseId')"
+  # wait for release-smoke on the merge commit to pass BEFORE tagging (Section 5, step 4)
+  SHA=\$(gh pr view release/v$VERSION --json mergeCommit --jq '.mergeCommit.oid // empty')
+  [ -n "\$SHA" ] || { echo "The release PR is not merged; do not tag"; false; }
+  RUN=
+  for _ in \$(seq 30); do
+    RUN=\$(gh run list --workflow=release-smoke.yml --commit "\$SHA" --json databaseId --jq '.[0].databaseId // empty')
+    [ -n "\$RUN" ] && break
+    sleep 10
+  done
+  if [ -n "\$RUN" ]; then gh run watch "\$RUN" --exit-status; else echo "No release-smoke run for \$SHA after 5 minutes"; false; fi
   git switch main && git pull --ff-only origin main
   git tag -s v$VERSION -m "v$VERSION — <one-line summary from CHANGELOG>"
   git push origin v$VERSION
