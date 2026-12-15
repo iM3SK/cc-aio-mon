@@ -256,7 +256,17 @@ gh pr merge --squash --delete-branch
 
 # 4. Wait for release-smoke to pass on main BEFORE tagging — it runs the real
 #    update.py --apply path from the previous tag (the pre-tag self-update gate).
-gh run watch "$(gh run list --workflow=release-smoke.yml --branch=main --limit=1 --json databaseId --jq '.[0].databaseId')"
+#    Select the run by the merge commit (a fresh push run can take a moment to
+#    register) and let --exit-status turn a failed run into a non-zero exit.
+SHA=$(gh pr view release/vX.Y.Z --json mergeCommit --jq '.mergeCommit.oid // empty')
+[ -n "$SHA" ] || { echo "The release PR is not merged; do not tag"; false; }
+RUN=
+for _ in $(seq 30); do
+  RUN=$(gh run list --workflow=release-smoke.yml --commit "$SHA" --json databaseId --jq '.[0].databaseId // empty')
+  [ -n "$RUN" ] && break
+  sleep 10
+done
+if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status; else echo "No release-smoke run for $SHA after 5 minutes"; false; fi
 
 # 5. Sync local main to the merge commit, THEN tag it (after it is on main)
 git switch main && git pull --ff-only origin main
