@@ -143,12 +143,9 @@ PY_FILES = ("monitor.py", "statusline.py", "shared.py", "pulse.py", "update.py",
 #                secondary labels, units and hints
 #   Aurora       status only — green ok, yellow warning, orange elevated,
 #                red critical — plus purple for money
-# CC_AIO_MON_THEME=light keeps every meaning on a light terminal with the same
-# Nord colors; any other value is the dark theme.
 E = "\033["
 R = E + "0m"
 B = E + "1m"
-THEME = "light" if os.environ.get("CC_AIO_MON_THEME", "").strip().lower() == "light" else "dark"
 C_RED = E + "38;2;191;97;106m"   # nord11 — critical, error, removed lines
 C_ORN = E + "38;2;208;135;112m"  # nord12 — elevated (partial outage, affected model)
 C_YEL = E + "38;2;235;203;139m"  # nord13 — warning
@@ -162,45 +159,6 @@ C_WHT = E + "38;2;236;239;244m"  # nord6 — values
 C_TXT = E + "38;2;216;222;233m"  # nord4 — body text
 C_MUT = E + "38;2;97;110;136m"   # nord3 brightened (Nord comment color) — secondary text
 C_DIM = E + "38;2;76;86;106m"    # nord3 — chrome, inactive data
-BG_BAR = E + "48;2;59;66;82m"    # nord1 — title bar background
-BREATH_LO, BREATH_HI = (72, 86, 66), (163, 190, 140)  # session dot: small, large (C_GRN)
-
-
-class _Ink(str):
-    """A text color that knows the color of the bar or dot it stands for."""
-    fill = ""
-
-
-def _ink(sgr, fill):
-    ink = _Ink(E + sgr + "m")
-    ink.fill = E + "38;2;" + fill + "m"
-    return ink
-
-
-def fill(color):
-    """Color of a bar or dot. On the dark theme it is the text color itself."""
-    return getattr(color, "fill", color)
-
-
-if THEME == "light":
-    # nord7-nord15 are too pale for text on white, so text is Polar Night there:
-    # a status lies on its Aurora color, the other hues show in bars and dots.
-    _N0 = "38;2;46;52;64"
-    C_RED = _ink("38;2;236;239;244;48;2;191;97;106", "191;97;106")  # nord6 on nord11
-    C_ORN = _ink(_N0 + ";48;2;208;135;112", "208;135;112")          # nord0 on nord12
-    C_YEL = _ink(_N0 + ";48;2;235;203;139", "235;203;139")          # nord0 on nord13
-    C_GRN = _ink(_N0 + ";48;2;163;190;140", "163;190;140")          # nord0 on nord14
-    C_PUR = _ink(_N0, "180;142;173")   # nord15
-    C_TEAL = _ink(_N0, "143;188;187")  # nord7
-    C_CYN = _ink(_N0, "136;192;208")   # nord8
-    C_BLU = _ink(_N0, "129;161;193")   # nord9
-    C_NAV = _ink(_N0, "94;129;172")    # nord10
-    C_WHT = E + _N0 + "m"              # nord0 — values
-    C_TXT = E + "38;2;59;66;82m"       # nord1 — body text
-    C_MUT = E + "38;2;76;86;106m"      # nord3 — secondary text
-    C_DIM = _ink("38;2;76;86;106", "216;222;233")  # nord3, bars nord4 — chrome, inactive data
-    BG_BAR = E + "48;2;136;192;208m"   # nord8 — title bar background
-    BREATH_LO, BREATH_HI = (216, 222, 233), (163, 190, 140)  # nord4, nord14
 
 # Semantic aliases — call sites name the role, the palette above names the hue.
 C_LABEL = C_CYN

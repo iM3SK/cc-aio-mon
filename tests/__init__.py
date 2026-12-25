@@ -25,5 +25,5 @@ tempfile.tempdir = TEST_TMP
 os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(TEST_TMP, "no-claude-config")
 os.environ["CC_AIO_MON_FABLE_REFRESH_SEC"] = "0"
 # Settings of the developer that would change what the tests see.
-for _name in ("CC_AIO_MON_THEME", "CC_AIO_MON_REMOTE", "CC_AIO_MON_NO_UPDATE_CHECK"):
+for _name in ("CC_AIO_MON_REMOTE", "CC_AIO_MON_NO_UPDATE_CHECK"):
     os.environ.pop(_name, None)

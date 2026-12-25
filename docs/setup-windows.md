@@ -114,7 +114,6 @@ Quit the monitor before `--apply` (the update refuses to run next to it) and sta
 **Garbled output or missing colors**
 - Windows Terminal is recommended. The classic console window (cmd.exe, PowerShell) shows truecolor too since Windows 10 version 1703; older builds do not.
 - Test color support: `py -c "print('\033[38;2;163;190;140mGREEN\033[0m')"` prints a soft green word.
-- On a light background set `CC_AIO_MON_THEME=light`.
 
 **Diacritics show as `Ĺĺ` / `ĂĄ` / `Ăľ` mojibake**
 - `monitor.py` already switches the console output code page to UTF-8 (CP 65001) on startup and restores it on exit. If you still see mojibake, you are likely either (a) on a Windows version that does not honour `SetConsoleOutputCP` from Python (rare), or (b) viewing the screen of a `monitor.py` instance started **before** v1.12.1 — quit (`q`) and relaunch.

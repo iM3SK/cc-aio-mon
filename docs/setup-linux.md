@@ -105,7 +105,6 @@ Quit the monitor before `--apply` (the update refuses to run next to it) and sta
 - Check `$TERM`: should be `xterm-256color` or similar.
 - The monitor and the statusline always send 24-bit colors and do not read `COLORTERM`; use a terminal that supports them. If only the statusline inside Claude Code has wrong colors, start Claude Code with `COLORTERM=truecolor`.
 - Test: `python3 -c "print('\033[38;2;163;190;140mGREEN\033[0m')"` prints a soft green word.
-- On a light background set `CC_AIO_MON_THEME=light`.
 
 **Keyboard not responding in dashboard**
 - The terminal must support raw keyboard input.

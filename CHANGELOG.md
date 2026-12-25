@@ -3,8 +3,6 @@
 ## v1.22.0 — 2026-12-26
 
 **New:**
-- **Light theme.** `CC_AIO_MON_THEME=light` uses the same Nord palette on a
-  light background: dark text, a status on its color, the hues in bars and dots.
 - **Spend limit (SPL).** Accounts behind a company gateway with a spend limit see
   its usage, reset time and amounts in the statusline and the dashboard.
 - **Ctrl+Z suspends the monitor** on macOS and Linux and restores the terminal;
@@ -69,10 +67,11 @@
 - **JSON piped from Windows PowerShell 5.1 with UTF-8** is read.
 
 **Documentation:**
+- The README shows the screens side by side.
 - README, setup guides, security policy and the file contract match the program.
   Turning off all network traffic also needs `CC_AIO_MON_FABLE_REFRESH_SEC=0`.
 
-**Tests:** 1262 passing (+129).
+**Tests:** 1257 passing (+124).
 
 ## v1.21.5 — 2026-12-25
 

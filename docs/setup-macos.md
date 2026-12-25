@@ -102,7 +102,6 @@ Quit the monitor before `--apply` (the update refuses to run next to it) and sta
 **Raw escape codes or wrong colors**
 - Terminal.app supports truecolor since macOS 26. On an older macOS use iTerm2, Kitty or Alacritty.
 - Test: `python3 -c "print('\033[38;2;163;190;140mGREEN\033[0m')"` prints a soft green word.
-- On a light background set `CC_AIO_MON_THEME=light`.
 
 **`python3` not found after brew install**
 - Run `brew link python` or use the full path: `/opt/homebrew/bin/python3`.

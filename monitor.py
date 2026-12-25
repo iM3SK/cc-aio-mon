@@ -75,7 +75,6 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     FABLE_MAX_AGE, read_account_limits, spawn_usage_refresh,
                     E, R, B, C_RED, C_GRN, C_YEL, C_ORN, C_TEAL, C_CYN, C_BLU, C_NAV,
                     C_WHT, C_TXT, C_MUT, C_DIM, C_LABEL, C_MONEY, C_INFO,
-                    BG_BAR, BREATH_LO, BREATH_HI, fill,
                     level_color, brn_color, WARN_BRN, _env_float)
 import pulse
 import transcripts
@@ -392,6 +391,7 @@ else:
 
 # ---------------------------------------------------------------------------
 # ANSI — E, R, B, C_RED..C_DIM imported from shared.py
+BG_BAR = E + "48;2;59;66;82m"  # nord1 — header/bar background
 # ---------------------------------------------------------------------------
 HIDE_CUR = E + "?25l"
 SHOW_CUR = E + "?25h"
@@ -524,8 +524,8 @@ def mkbar(pct, color=None, show_pct=True):
     empty = BAR_W - filled
     bar = (
         f"{C_DIM}[{R}"
-        f"{fill(color)}{BF * filled}{R}"
-        f"{fill(C_DIM)}{SH * empty}{R}"
+        f"{color}{BF * filled}{R}"
+        f"{C_DIM}{SH * empty}{R}"
         f"{C_DIM}]{R}"
     )
     if show_pct:
@@ -1052,6 +1052,8 @@ def _snapshot_mtime(data):
 SESSION_DOT = "●"  # static marker of an inactive session
 _BREATH_DOTS = ("·", "∙", "•", "●")  # small → large, all one cell wide
 _BREATH_PERIOD = 2.0  # seconds per full small → large → small cycle
+_BREATH_HI = (163, 190, 140)  # C_GRN
+_BREATH_LO = (72, 86, 66)  # dark green, still readable on a dark terminal
 
 # RLS spinner — pulse dot, 4 frames, 500ms
 _SPIN_RLS = ["∙", "○", "●", "○"]
@@ -1064,7 +1066,7 @@ def breath_dot(now=None):
     """Return (truecolor SGR, glyph) of the breathing session dot at monotonic time `now`."""
     t = time.monotonic() if now is None else now
     v = 0.5 - 0.5 * math.cos(2 * math.pi * (t % _BREATH_PERIOD) / _BREATH_PERIOD)
-    r, g, b = (round(lo + (hi - lo) * v) for lo, hi in zip(BREATH_LO, BREATH_HI))
+    r, g, b = (round(lo + (hi - lo) * v) for lo, hi in zip(_BREATH_LO, _BREATH_HI))
     glyph = _BREATH_DOTS[min(len(_BREATH_DOTS) - 1, int(v * len(_BREATH_DOTS)))]
     return f"{E}38;2;{r};{g};{b}m", glyph
 
@@ -1557,7 +1559,7 @@ def render_legend(cols, rows):
     buf.append(f"{_hk('u')}   {C_TXT}Update Manager{R} {C_MUT}a=apply{R}")
     key("l", "Legend")
     key("1-3", "Token Stats Period", gap=" ")
-    buf.append(f"{_hk('f')}   {C_TXT}Agents filter: {R}{fill(C_GRN)}●{R}{C_TXT} working {R}{C_DIM}○{R}{C_TXT} finished{R}")
+    buf.append(f"{_hk('f')}   {C_TXT}Agents filter: {R}{C_GRN}●{R}{C_TXT} working {R}{C_DIM}○{R}{C_TXT} finished{R}")
     buf.extend(_pack_items(
         [f"{_hk('↑↓ jk')} {C_TXT}Scroll modal / move picker{R}",
          f"{C_MUT}PgUp/Dn Home/End{R}"],
@@ -1566,9 +1568,9 @@ def render_legend(cols, rows):
     # ── Colors: one meaning per color, shared by every screen ──
     section("COLORS")
     buf.extend(_pack_items(
-        [f"{fill(C_GRN)}●{R} {C_TXT}ok{R}", f"{fill(C_YEL)}●{R} {C_TXT}warning{R}",
-         f"{fill(C_ORN)}●{R} {C_TXT}elevated{R}", f"{fill(C_RED)}●{R} {C_TXT}critical{R}",
-         f"{fill(C_MONEY)}●{R} {C_TXT}money{R}", f"{fill(C_INFO)}●{R} {C_TXT}no threshold{R}"],
+        [f"{C_GRN}●{R} {C_TXT}ok{R}", f"{C_YEL}●{R} {C_TXT}warning{R}",
+         f"{C_ORN}●{R} {C_TXT}elevated{R}", f"{C_RED}●{R} {C_TXT}critical{R}",
+         f"{C_MONEY}●{R} {C_TXT}money{R}", f"{C_INFO}●{R} {C_TXT}no threshold{R}"],
         SW, gap="   "))
     sub(f"CTX 5HL FBL 7DL SPL CTR: yellow from {WARN_PCT:g} %, red from {CRIT_PCT:g} %")
     sub(f"CHR: yellow at {100 - WARN_PCT:g} % or less, red at {100 - CRIT_PCT:g} % or less")
@@ -2879,7 +2881,7 @@ def render_agents(data, cols, rows, active_only=False):
     # Emit every agent; _window_buf provides the scrollable window (the old
     # rows-8 cap + "+N more" is gone — the list is now scrollable instead).
     for a in shown:
-        dot = f"{fill(C_GRN)}●{R}" if a["active"] else f"{C_DIM}○{R}"
+        dot = f"{C_GRN}●{R}" if a["active"] else f"{C_DIM}○{R}"
         tool = _tool_abbr(a["tool"])
         # Fixed-width columns so the token / tool columns line up regardless of
         # how wide each agent's formatted token count is (pad the plain text

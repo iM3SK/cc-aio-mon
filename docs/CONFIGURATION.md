@@ -50,19 +50,6 @@ If you add a new env var, add it here in the same commit.
   traffic also set `CC_AIO_MON_NO_UPDATE_CHECK=1` and
   `CC_AIO_MON_FABLE_REFRESH_SEC=0`.
 
-### `CC_AIO_MON_THEME`
-
-- **Type:** string (`light`, any case; anything else means dark)
-- **Default:** unset → dark palette
-- **Read by:** `shared.py` (`THEME`)
-- **Effect:** `light` keeps the Nord palette and the meaning of every color. Text
-  is dark (nord0, nord1, nord3), a status lies on its color (nord11 to nord14),
-  the other hues show in bars and dots. The terminal's own background is not
-  detected.
-- **When to set:** a terminal with a light background. Set it where both
-  programs see it: in the shell for `monitor.py`, and in the `env` block of
-  Claude Code's `settings.json` for the statusline.
-
 ### `CC_AIO_MON_REMOTE`
 
 - **Type:** string (git remote URL, exact match)

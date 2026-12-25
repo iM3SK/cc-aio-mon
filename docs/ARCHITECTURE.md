@@ -118,7 +118,7 @@ daemon thread).
 
 **shared.py** — The shared kernel. Single source of truth for: `VERSION`,
 `SCHEMA_VERSION`, `PY_FILES`, `DATA_DIR`, the Nord ANSI palette with its role
-aliases, light variant (`CC_AIO_MON_THEME`) and status colors (`level_color()`, `brn_color()`), `WARN_PCT` /
+aliases and status colors (`level_color()`, `brn_color()`), `WARN_PCT` /
 `CRIT_PCT` / `WARN_BRN` thresholds, `calc_rates()` (BRN/CTR computation from JSONL history),
 `load_history()`, `account_rate_limits()`, `purge_data_dir()`, `safe_read()`, `is_safe_dir()`, `is_own_dir()`,
 `ensure_data_dir()`, `run_git()` (minimal env whitelist, bounded time), `acquire_singleton_lock()`,

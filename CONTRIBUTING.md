@@ -26,7 +26,7 @@
    `unittest discover tests/`, so the `py tests.py` invocation continues to work
    unchanged.
 
-   **Baseline: 1262 tests (skip count is platform-dependent — on a standard Linux/macOS box with git only the Windows-only path case-folding test skips; more skip on Windows or where git/symlinks/SIGPIPE are unavailable).**
+   **Baseline: 1257 tests (skip count is platform-dependent — on a standard Linux/macOS box with git only the Windows-only path case-folding test skips; more skip on Windows or where git/symlinks/SIGPIPE are unavailable).**
    Contributions must not reduce the test count without explanation. If you add
    tests, put them in the file that matches the module under test — helpers go in
    `test_shared.py`, rendering in `test_monitor.py`, and so on. Tests run with their own
@@ -56,7 +56,7 @@
 ## What to keep in sync
 
 - **`shared.py` is the single source of truth** — all cross-file constants, helpers, ANSI palette, and regexes live there. Never duplicate a literal or a helper in `statusline.py` / `monitor.py` / `pulse.py` / `update.py`. The shared surface includes:
-  - **Constants:** `VERSION`, `PY_FILES`, `_SID_RE`, `_ANSI_RE`, `MIN_EPOCH`, `MAX_FILE_SIZE`, `HISTORY_READ_MAX`, `HISTORY_AGGREGATE_MAX`, `HISTORY_RATE_SAMPLES`, `TRANSCRIPT_MAX_BYTES`, `DATA_DIR`, `DATA_DIR_NAME`, `VERSION_RE`, `RESERVED_SIDS`, `WARN_PCT`, `CRIT_PCT`, `WARN_BRN`, `DEAD_SESSION_TTL`, `HISTORY_RETENTION_SEC`, `THEME`.
+  - **Constants:** `VERSION`, `PY_FILES`, `_SID_RE`, `_ANSI_RE`, `MIN_EPOCH`, `MAX_FILE_SIZE`, `HISTORY_READ_MAX`, `HISTORY_AGGREGATE_MAX`, `HISTORY_RATE_SAMPLES`, `TRANSCRIPT_MAX_BYTES`, `DATA_DIR`, `DATA_DIR_NAME`, `VERSION_RE`, `RESERVED_SIDS`, `WARN_PCT`, `CRIT_PCT`, `WARN_BRN`, `DEAD_SESSION_TTL`, `HISTORY_RETENTION_SEC`.
   - **ANSI palette:** `E`, `R`, `B`, `C_RED`, `C_GRN`, `C_YEL`, `C_ORN`, `C_CYN`, `C_WHT`, `C_DIM`.
   - **Helpers:** `as_dict`, `json_object`, `parse_commit_id`, `_num`, `_sanitize`, `safe_read`, `f_tok`, `f_cost`, `f_dur`, `f_cd`, `char_width`, `is_safe_dir`, `is_own_dir`, `ensure_data_dir`, `purge_data_dir`, `account_rate_limits`, `stamp_limits`, `snapshot_time`, `ensure_utf8_stdout`, `load_history`, `strip_context_suffix`, `compact_context_suffix`, `badge_context_suffix`, `claude_json_path`, `claude_projects_dir`, `ellipsize`, `projects_config_path`, `load_projects_config`, `resolve_project`, `effort_level`, `context_tokens`, `extract_changelog_entry`, `which_abs`, `run_git`, `kill_process_tree`, `redact_urls`, `is_downgrade`, `verify_origin_remote`, `calc_rates`, `atomic_write_text`, `acquire_singleton_lock`, `lock_file_handle`, `unlock_file_handle`, `check_syntax_after_pull`, `parse_ahead_behind`, `rotate_crash_log`, and the self-update git queries `git_current_branch`, `git_tracked_changes`, `git_ahead_behind`, `git_remote_commit`, `git_remote_version`, `git_new_commits`, `git_remote_changelog_entry`, `git_head_commit`, `git_fast_forward`.
   - If you add a helper or constant that is (or could be) used by more than one module, put it in `shared.py` from day one.

@@ -34,14 +34,33 @@ https://github.com/user-attachments/assets/1cadb7c5-1b7b-42e9-a91f-feb1c964f8c5
 | **IPC** | Atomic JSON snapshots + JSONL history in `$TMPDIR/claude-aio-monitor/` — no sockets, no databases |
 
 <p align="center">
-  <a href="screenshots/cc-aio-mon-dashboard.png"><img src="screenshots/cc-aio-mon-dashboard.png" alt="CC AIO MON — fullscreen TUI dashboard for a working Claude Code session: model, effort and permission mode under the title, a CTF context-full warning, then API ratio, cache hit rate, context window, 5-hour, Fable and 7-day rate limits with reset countdowns, burn rate, context rate and cost"></a><br>
-  <sub><b>Fullscreen dashboard</b> — context window, API ratio, cache hit rate, rate limits, burn rate and cross-session cost at a glance. Shown here for a Claude Code session at work, with the <code>CTF</code> warning blinking under the session line. The sessions in all screenshots on this page are sample data.</sub>
-</p>
-
-<p align="center">
   <a href="screenshots/cc-aio-mon-statusline.png"><img src="screenshots/cc-aio-mon-statusline.png" alt="CC AIO MON — statusline showing the model, EFF effort level, CTX, 5HL, FBL and 7DL with reset countdowns, CST and the BRN burn rate"></a><br>
   <sub><b>Statusline</b> — a single-line status bar (model, effort, context, rate limits, cost, burn) for your Claude Code prompt.</sub>
 </p>
+
+## Screens
+
+Sample data. Click a picture for the full size.
+
+<table>
+  <tr>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-dashboard.png"><img src="screenshots/cc-aio-mon-dashboard.png" alt="CC AIO MON — fullscreen TUI dashboard for a working Claude Code session: model, effort and permission mode under the title, a CTF context-full warning, then API ratio, cache hit rate, context window, 5-hour, Fable and 7-day rate limits with reset countdowns, burn rate, context rate and cost"></a><br><sub><b>Dashboard</b> — context, rate limits, burn rate and cost at a glance</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-inactive.png"><img src="screenshots/cc-aio-mon-inactive.png" alt="CC AIO MON — dashboard of an inactive session: a Session Inactive header with the minutes since the last update and every metric dimmed at its last known value"></a><br><sub><b>Inactive session</b> — the last known values stay, dimmed</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-desktop.png"><img src="screenshots/cc-aio-mon-desktop.png" alt="CC AIO MON — dashboard of a Claude desktop app session, with est. tags next to the session name, API time and cost"></a><br><sub><b>Desktop app session</b> — estimated from the transcript, tagged <code>est.</code></sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-picker.png"><img src="screenshots/cc-aio-mon-picker.png" alt="CC AIO MON — session picker with CLI SESSIONS and DESKTOP APP SESSIONS sections, a cursor, model codes, a desk tag, and live and stale tags"></a><br><sub><b>Session picker</b> (<code>s</code>) — CLI and desktop app sessions</sub></td>
+  </tr>
+  <tr>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-cost.png"><img src="screenshots/cc-aio-mon-cost.png" alt="CC AIO MON — cost breakdown modal with LAST REQUEST + SESSION BREAKDOWN sections, cache savings, burn rate over time"></a><br><sub><b>Cost breakdown</b> (<code>c</code>) — last request, whole session, burn rate over time</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-stats.png"><img src="screenshots/cc-aio-mon-stats.png" alt="CC AIO MON — token stats modal, All Time period: sessions, active days, streak, longest session, peak day and a per-model breakdown with cache tokens"></a><br><sub><b>Token stats</b> (<code>t</code>) — tokens per model, streaks, peak day</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-agents.png"><img src="screenshots/cc-aio-mon-agents.png" alt="CC AIO MON — agents fan-out modal showing 3 active of 4 agents, summed token usage, and a per-agent list with token counts and last tool"></a><br><sub><b>Agents fan-out</b> (<code>a</code>) — tokens and last tool of every subagent</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-pulse.png"><img src="screenshots/cc-aio-mon-pulse.png" alt="CC AIO MON — Anthropic Pulse modal showing stability score, indicator, incidents, latency p50/p95, and component status"></a><br><sub><b>Anthropic Pulse</b> (<code>p</code>) — backend stability, incidents, latency</sub></td>
+  </tr>
+  <tr>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-update.png"><img src="screenshots/cc-aio-mon-update.png" alt="CC AIO MON — update manager showing current vs remote version, freshness timestamp, GitHub repo link, and apply option"></a><br><sub><b>Update manager</b> (<code>u</code>) — current and remote version, one-key apply</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-menu.png"><img src="screenshots/cc-aio-mon-menu.png" alt="CC AIO MON — menu modal with navigation hub, views, and system sections"></a><br><sub><b>Menu</b> (<code>m</code>) — every view and action</sub></td>
+    <td width="25%" valign="top"><a href="screenshots/cc-aio-mon-legend.png"><img src="screenshots/cc-aio-mon-legend.png" alt="CC AIO MON — legend overlay with the hotkeys section, the color meanings and the start of the dashboard metric glossary, with a scroll position hint"></a><br><sub><b>Legend</b> (<code>l</code>) — hotkeys, colors and every metric code</sub></td>
+  </tr>
+</table>
 
 ## Why CC AIO MON?
 
@@ -53,16 +72,6 @@ https://github.com/user-attachments/assets/1cadb7c5-1b7b-42e9-a91f-feb1c964f8c5
 | **CC AIO MON** | **Official stdin JSON protocol** | **Real-time, stdlib only, most complete** |
 
 Other monitors scrape log files or estimate costs from token counts. For Claude Code in a terminal, CC AIO MON reads the **official Claude Code statusline JSON** — the cost, context and rate limits Claude Code itself reports. Claude desktop app sessions have no statusline, so for them the monitor estimates the same metrics from the session transcript and labels them as estimates.
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-menu.png"><img src="screenshots/cc-aio-mon-menu.png" alt="CC AIO MON — menu modal with navigation hub, views, and system sections"></a><br>
-  <sub><b>Menu</b> (<code>m</code>) — the navigation hub: views, system actions, and the scroll-key reference.</sub>
-</p>
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-legend.png"><img src="screenshots/cc-aio-mon-legend.png" alt="CC AIO MON — legend overlay with the hotkeys section, the color meanings and the start of the dashboard metric glossary, with a scroll position hint"></a><br>
-  <sub><b>Legend</b> (<code>l</code>) — hotkeys first, then the full glossary of every metric code (scroll for more).</sub>
-</p>
 
 ## Setup
 
@@ -87,39 +96,15 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 - **Cross-session cost tracking** — TDY (today) and WEK (rolling 7-day) aggregate cost across all Claude Code sessions, in a terminal and in the desktop app.
 - **Token usage stats** — press `t` for a per-model token breakdown (In / Out / Calls, plus Cache Read and Cache Write rows when non-zero), session count, active days, streaks, longest session, and most active day. Reads `~/.claude/projects/` transcripts. Filterable by All Time / Last 7 Days / Last 30 Days. Initial loading and period changes run in the background so the modal remains responsive. Model bars and daily peak (PEAK) count all token types: input + output + cache_read + cache_write.
 - **Update manager** — press `u` to check for updates; a result older than a minute is checked again. Shows current vs remote version, new commits, changelog preview, and safety warnings. Press `a` to apply.
-<p align="center">
-  <a href="screenshots/cc-aio-mon-stats.png"><img src="screenshots/cc-aio-mon-stats.png" alt="CC AIO MON — token stats modal, All Time period: sessions, active days, streak, longest session, peak day and a per-model breakdown with cache tokens"></a><br>
-  <sub><b>Token stats</b> (<code>t</code>) — per-model token breakdown, sessions, streaks and peak-day.</sub>
-</p>
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-cost.png"><img src="screenshots/cc-aio-mon-cost.png" alt="CC AIO MON — cost breakdown modal with LAST REQUEST + SESSION BREAKDOWN sections, cache savings, burn rate over time"></a><br>
-  <sub><b>Cost breakdown</b> (<code>c</code>) — last-request and whole-session cost, cache savings, and burn rate over time.</sub>
-</p>
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-pulse.png"><img src="screenshots/cc-aio-mon-pulse.png" alt="CC AIO MON — Anthropic Pulse modal showing stability score, indicator, incidents, latency p50/p95, and component status"></a><br>
-  <sub><b>Anthropic Pulse</b> (<code>p</code>) — backend stability score, active incidents, and API latency.</sub>
-</p>
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-update.png"><img src="screenshots/cc-aio-mon-update.png" alt="CC AIO MON — update manager showing current vs remote version, freshness timestamp, GitHub repo link, and apply option"></a><br>
-  <sub><b>Update manager</b> (<code>u</code>) — current vs remote version, changelog preview, and one-key apply.</sub>
-</p>
-
 - **Cross-platform** — Windows (Terminal, PowerShell, Git Bash), macOS (Terminal, iTerm2), Linux. CI-tested: Ubuntu (Python 3.8, 3.10, 3.11, 3.12, 3.13, 3.14), Windows (Python 3.12), macOS (Python 3.12).
-- **Nord truecolor palette** — ANSI 24-bit color where every color has one meaning. On a light terminal set `CC_AIO_MON_THEME=light`: the same Nord colors, with dark text, a status on its color and the hues in bars and dots. Aurora marks status (green = ok, yellow = warning, orange = elevated, red = critical) and money (purple); Frost marks metric codes, hotkeys and informational bars; Snow Storm carries values; Polar Night carries separators and secondary text. The legend (`l`) lists the same key. Note: the Nord red/green pair is **not colorblind-safe** (similar luminance for deuteranopia/protanopia); every metric also carries a text label + numeric value, so color is redundant context only.
+- **Nord truecolor palette** — ANSI 24-bit color where every color has one meaning: Aurora marks status (green = ok, yellow = warning, orange = elevated, red = critical) and money (purple); Frost marks metric codes, hotkeys and informational bars; Snow Storm carries values; Polar Night carries separators and secondary text. The legend (`l`) lists the same key. Note: the Nord red/green pair is **not colorblind-safe** (similar luminance for deuteranopia/protanopia); every metric also carries a text label + numeric value, so color is redundant context only.
 - **Responsive layout** — statusline drops right segments for narrow terminals. When the dashboard does not fit the height, the least important rows go first, the session cost stays, and the footer says how many rows are hidden.
 - **Multi-session** — auto-detects CLI sessions via temp files and desktop app sessions via their transcripts. Scrolling two-section picker (CLI / desktop app) for multiple sessions. Press `s` to switch anytime. The picker and dashboard header show Claude Code's auto-generated session title (`ai-title` records in the transcript) when no explicit `session_name` is set; falls back to the UUID prefix if neither is available. On the dashboard, an auto-generated ai-title label is capped at 24 characters; the picker shows the full title.
-- **Stale detection** — sessions idle > 30 minutes get dimmed metrics with last known values preserved. See [Session States](#session-states) for a visual example.
+- **Stale detection** — sessions idle > 30 minutes get dimmed metrics with last known values preserved. See [Session States](#session-states).
 - **Auto-purge** — dead session snapshots older than 48 hours are automatically cleaned up from the temp directory; their history stays 8 days so WEK still counts the whole week.
 - **Release check (RLS)** — background version check against GitHub once per hour. Shows a green `Up to date` or a blinking yellow `vX.Y.Z available` in the dashboard. Disable with `CC_AIO_MON_NO_UPDATE_CHECK=1`.
 - **Menu modal** — press `m` to open the navigation hub. Quick access to all features: refresh, session switch, legend, token stats, agents fan-out, cost breakdown, Anthropic Pulse, update manager.
 - **Agents fan-out** — press `a` for a live view of the subagents / Workflow agents spawned by the watched session: active/total count, summed token usage, and a per-agent list (id, tokens, last tool) sorted by recency, refreshed while the modal is open. An agent counts as active until its transcript holds a final answer, also during a long tool call; without one it counts as finished after 30 minutes of silence. The newest 256 agents are read; the modal names the number of older ones. Press `f` to toggle an **active-only** filter that hides finished agents (a non-destructive "clear board" — nothing on disk is touched). Reads each agent's transcript under `~/.claude/projects/<proj>/<session>/subagents/agent-*.jsonl` (lazy, TTL-cached, containment-checked). When a Task or Workflow fans out across dozens of agents, you can see it happen in real time.
-<p align="center">
-  <a href="screenshots/cc-aio-mon-agents.png"><img src="screenshots/cc-aio-mon-agents.png" alt="CC AIO MON — agents fan-out modal showing 3 active of 4 agents, summed token usage, and a per-agent list with token counts and last tool"></a><br>
-  <sub><b>Agents fan-out</b> (<code>a</code>) — live subagent / Workflow view: active/total, summed tokens, per-agent tokens and last tool.</sub>
-</p>
 - **Cost breakdown** — press `c` for two scopes: **LAST REQUEST (est.)** shows last-message token costs from `current_usage`; **SESSION BREAKDOWN (est.)** aggregates the entire session from transcript JSONL with per-record model pricing and reconciliation against server-reported CST (warn tag if delta >15%). CST displays `0.00 $` for a reported zero and `n/a` for missing or invalid data. The detail explains missing usage or an unavailable transcript estimate, and shows the estimate total even without a reported CST. Also shows cache savings percentage and burn rate over time bars. When non-zero, **WSR / WFR** rows count web searches and web fetches: Claude Code's own `WebSearch` / `WebFetch` calls and server-side ones (`usage.server_tool_use`) and **TIE / T5M** rows split cache-creation tokens between the 1-hour and 5-minute ephemeral TTLs.
 - **Anthropic Pulse** — press `p` for real-time Anthropic backend stability. Weighted score (0-100) from `status.claude.com` + HTTPS probe on `api.anthropic.com/v1/messages` (TLS + HTTP latency). The score uses only the components coding depends on (Claude API, Claude Code): their worst status and the incidents that list them or no component at all; incidents elsewhere (e.g. claude.ai) and the page-wide indicator are shown but not scored. Scheduled maintenance is listed with its window. Rolling-median smoothed verdict (`SAFE TO CODE` / `DEGRADED` / `NOT SAFE TO CODE`). Per-model tagging of active incidents (fable/mythos/opus/sonnet/haiku) — prefers `incidents[].components[]` array, falls back to regex on title. JSONL history in `$TMPDIR/claude-aio-monitor/pulse.jsonl` with hybrid cleanup (24h age cutoff on startup + runtime rotation at 1 MB). **Zero token cost, zero API key required.**
 - **Security hardened** — session ID regex validation (`[a-zA-Z0-9_-]{1,128}`) with Windows reserved-device-name rejection (`CON`/`PRN`/`AUX`/`NUL`/`COM0-9`/`LPT0-9`, case-insensitive), C0/C1 control character sanitization, atomic writes via `NamedTemporaryFile`, symlink/junction rejection on the temp data directory and `~/.claude/projects/`, transcript containment checks, and bounded reads for JSON, JSONL, transcripts, Pulse responses, and post-update source checks.
@@ -130,16 +115,6 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 ## Session States
 
 The dashboard distinguishes **active** and **inactive** sessions. An active session receives fresh JSON snapshots from `statusline.py` on every Claude Code event. When no update arrives for more than 30 minutes and Claude Code no longer has the session open (no entry with a running process in its `~/.claude/sessions/` registry), `monitor.py` marks the session as stale: the header switches to `Session Inactive`, the time-since-last-update is shown in parentheses (e.g. `(617m)`), and every metric is rendered in the dimmed variant of its color. Last known values are preserved — nothing is zeroed out — so you can still see where the session left off (context used, cost accumulated, rate-limit buckets, burn rate at time of freeze).
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-inactive.png"><img src="screenshots/cc-aio-mon-inactive.png" alt="CC AIO MON — dashboard of an inactive session: a Session Inactive header with the minutes since the last update and every metric dimmed at its last known value"></a><br>
-  <sub><b>Inactive session</b> — the header shows the time since the last update; the last known values stay, dimmed.</sub>
-</p>
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-picker.png"><img src="screenshots/cc-aio-mon-picker.png" alt="CC AIO MON — session picker with CLI SESSIONS and DESKTOP APP SESSIONS sections, a cursor, model codes, a desk tag, and live and stale tags"></a><br>
-  <sub><b>Session picker</b> (<code>s</code>) — CLI and desktop app sessions in two sections; move the cursor and press <code>Enter</code> (see <a href="#session-picker">Session Picker</a>).</sub>
-</p>
 
 Press `r` to read the files at once (the time since the last update goes back to zero only when new data has arrived), or `s` to switch to a different session from the picker. If the session has truly ended and you want it out of the picker, delete its JSON/JSONL pair from `$TMPDIR/claude-aio-monitor/`.
 
@@ -249,12 +224,7 @@ Every session is listed; the list scrolls to keep the cursor visible, with the h
 
 ### Desktop app sessions
 
-The Claude desktop app runs Claude Code without its terminal interface, so the `statusLine` command never runs and no snapshot reaches the temp directory. The monitor reads these sessions from their transcript instead and marks them `desktop app, estimated` (`est.` in a narrow terminal, where a long session name is cut with `…` so the tags stay visible):
-
-<p align="center">
-  <a href="screenshots/cc-aio-mon-desktop.png"><img src="screenshots/cc-aio-mon-desktop.png" alt="CC AIO MON — dashboard of a Claude desktop app session, with est. tags next to the session name, API time and cost"></a><br>
-  <sub><b>Desktop app session</b> — the same dashboard, estimated from the transcript and tagged <code>est.</code></sub>
-</p>
+The Claude desktop app runs Claude Code without its terminal interface, so the `statusLine` command never runs and no snapshot reaches the temp directory. The monitor reads these sessions from their transcript instead and marks them `desktop app, estimated` (`est.` in a narrow terminal, where a long session name is cut with `…` so the tags stay visible).
 
 - **CST, BRN** — estimated from per-model token prices, counting each request once, subagents included. A model without a known price uses Sonnet-tier rates and is marked `model price unknown`. When a session closes, Claude Code writes its own total to the transcript; CST takes over what that total holds beyond the listed requests.
 - **Subagents without a transcript** — a subagent transcript deleted while the monitor runs keeps its cost. One deleted earlier is not counted until Claude Code writes its total; CST then shows `N agent runs missing`.
@@ -311,7 +281,6 @@ The ranges apply to CTX, 5HL, FBL, 7DL, SPL and CTR in the statusline and the da
 | `CC_MON_DESKTOP_CTX` | `0` (auto-compact window) | dashboard | Window (tokens) behind CTX of desktop app sessions; set it to your `/autocompact` size. |
 | `CC_AIO_MON_FABLE_REFRESH_SEC` | `300` | both | Usage-cache refresh interval (FBL; all limits of desktop app sessions); `0` keeps the cache read-only |
 | `CC_AIO_MON_REMOTE` | *(unset)* | dashboard + updater | Accepted `origin` URL for self-update (e.g. your fork) |
-| `CC_AIO_MON_THEME` | *(unset)* | statusline + dashboard | `light` for terminals with a light background |
 | `CLAUDE_CONFIG_DIR` | *(unset)* | all | Claude Code config directory (transcripts and `.claude.json`); defaults to `~/.claude` and `~` |
 | `CC_AIO_MON_NO_UPDATE_CHECK` | *(unset)* | dashboard | Set to `1` to disable background release check |
 | `CC_AIO_MON_NO_PULSE` | *(unset)* | dashboard | Set to `1` to disable background Anthropic Pulse worker (no requests to Anthropic; for zero outbound traffic also set `CC_AIO_MON_NO_UPDATE_CHECK`) |
