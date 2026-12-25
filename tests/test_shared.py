@@ -1398,6 +1398,32 @@ class TestReadFableWeekly(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertIsNone(shared.read_fable_weekly(self.dir / "nope.json"))
+        self.assertIsNone(shared.read_account_limits(self.dir / "nope.json"))
+
+    def _account_doc(self, **util):
+        doc = _fable_doc()
+        doc["cachedUsageUtilization"]["utilization"].update(util)
+        return doc
+
+    def test_account_limits(self):
+        self._write(self._account_doc(
+            five_hour=None, seven_day={"utilization": 12, "resets_at": "2027-01-01T00:00:00+00:00"}))
+        got = shared.read_account_limits(self.path, now=_FABLE_FETCHED + 42)
+        # A window the account does not report has no row; the shape is the statusline's.
+        self.assertEqual(got["rate_limits"], {"seven_day": {"used_percentage": 12, "resets_at": 1798761600.0}})
+        self.assertAlmostEqual(got["age_s"], 42, places=1)
+
+    def test_account_limits_reject_bad_values_and_other_account(self):
+        self._write(self._account_doc(five_hour={"utilization": "x"}, seven_day={"utilization": 250}))
+        got = shared.read_account_limits(self.path, now=_FABLE_FETCHED)
+        self.assertEqual(got["rate_limits"], {"seven_day": {"used_percentage": 100, "resets_at": 0.0}})
+        doc = self._account_doc(seven_day={"utilization": 12})
+        doc["cachedUsageUtilization"]["accountUuid"] = "a"
+        doc["oauthAccount"] = {"accountUuid": "b"}
+        self.assertIsNone(shared.extract_account_limits(doc))
+        doc = self._account_doc(seven_day={"utilization": 12})
+        doc["cachedUsageUtilization"]["fetchedAtMs"] = None
+        self.assertIsNone(shared.extract_account_limits(doc))
 
     def test_invalid_path_never_raises(self):
         self.assertIsNone(shared.read_fable_weekly(object()))

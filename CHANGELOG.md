@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.21.3 — 2026-12-25
+
+**Desktop app sessions:**
+- **5HL, FBL and 7DL show without a CLI session.** They come from Claude Code's
+  own usage cache, the data `/usage` shows. While a desktop session is on
+  screen, the monitor refreshes the cache every 5 minutes without a prompt and
+  without cost. This needs the `claude` command in `PATH`, signed in to the same
+  account. `CC_AIO_MON_FABLE_REFRESH_SEC=0` turns it off.
+- **APR shows the API time**, measured from the request and response times in the
+  transcript.
+- **CST counts what no transcript holds.** Claude Code writes its own session
+  total when a session closes. The part missing from the transcripts, such as
+  subagents whose transcripts were deleted, is added to the cost.
+- **A subagent transcript deleted while the monitor runs keeps its cost.** One
+  deleted earlier shows as `N agent runs missing` until Claude Code writes its
+  total.
+- **TDY and WEK include sessions without a statusline**, marked `est.`.
+
+**Internal:**
+- `shared.spawn_usage_refresh()` starts the usage refresher for both the
+  statusline and the monitor. The refresher also works for accounts without the
+  Fable pool.
+
+**Tests:** 1129 passing (+14).
+
 ## v1.21.2 — 2026-12-25
 
 **Prices:**

@@ -70,10 +70,12 @@ If you add a new env var, add it here in the same commit.
   itself throttles usage-cache writes to one per minute); invalid or negative
   values fall back to the default
 - **Read by:** `shared.py` (`FABLE_REFRESH_SEC`), used by `statusline.py`
-  (`_maybe_refresh_fable`, `run_fable_refresh`) and by the FBL stale rule
+  (`_maybe_refresh_fable`, `run_fable_refresh`), by `monitor.py` for desktop
+  app sessions (`_refresh_desktop_limits`) and by the FBL stale rule
   (`shared.fable_display_state`)
 - **Effect:** how old Claude Code's cached usage data (`cachedUsageUtilization`
-  in `.claude.json`) may get before the statusline starts one detached
+  in `.claude.json`) may get before the statusline, or the monitor while a
+  desktop app session is on screen, starts one detached
   `statusline.py --refresh-fable` helper. This is an internal,
   version-dependent best-effort fallback: it sends a `get_usage` control
   request without a prompt to headless `claude -p`, with hooks disabled by the

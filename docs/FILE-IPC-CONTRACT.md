@@ -1,4 +1,4 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.21.2
+# FILE-IPC CONTRACT: cc-aio-mon v1.21.3
 
 **Status**: Active  
 **Version**: 1.20.2 (`SCHEMA_VERSION` = 1)\
@@ -237,6 +237,9 @@ Not part of the snapshot: these come from the session transcript (`~/.claude/pro
 | `usage.server_tool_use` | **consumed** — counts | Web search / fetch request counts (WSR / WFR); not priced |
 | `custom-title.customTitle`, `ai-title.aiTitle` | **consumed** — labels | A rename (`custom-title`) wins over the generated title |
 | `entrypoint`, `cwd`, `requestedModel`, `timestamp` | **consumed** — desktop sessions | Origin tag, label, `[1m]` window hint, duration |
+| `api-request` records (`id`, `timestamp`) with `requestRef` (assistant records) | **consumed** — desktop sessions | API time of a request: from its `api-request` record to the last assistant record that refers to it |
+| `cost-state` records: `totalCostUSD`, `startTime` | **consumed** — desktop sessions, TDY / WEK | Claude Code's own session total, cumulative from `startTime`, written when a session closes. What it holds beyond the listed requests is added to the cost at the time of the record |
+| `toolUseResult.agentId` / `runId` | **consumed** — desktop sessions | Started agents and workflow runs; those without a transcript and not covered by a later `cost-state` are reported as missing |
 | `permissionMode` (user records), `effort` (assistant records) | **consumed** — settings line | Latest non-sidechain value; the statusline JSON has no permission mode, so CLI sessions read it here too (transcript head and tail only) |
 | `usage.iterations`, `usage.service_tier`, `usage.inference_geo`, `usage.output_tokens_details` | **ignored** | |
 
@@ -249,7 +252,7 @@ Not part of the snapshot: these come from the session transcript (`~/.claude/pro
 | `_source` | str | `"desktop"` |
 | `_origin` | str | Entrypoint tag (`desk` for `claude-desktop`) |
 | `_mtime` | float | Transcript mtime; drives staleness and UPD |
-| `_session_cost` | dict | Cost breakdown, same shape as `transcripts._aggregate_session_cost()` |
+| `_session_cost` | dict | Cost breakdown, same shape as `transcripts._aggregate_session_cost()`; `cost_unlisted` is the part known only from a `cost-state` total, `agents_missing` the number of agent runs not counted |
 | `effort` | dict | `{level}` from the latest assistant record; empty when the transcript has none |
 | `permission_mode` | str | Raw mode of the latest prompt, e.g. `default` or `bypassPermissions`; an unknown mode is shown as written |
 
@@ -308,20 +311,32 @@ config file via `shared.read_fable_weekly()`:
   suppresses the countdown; it does not crash the reader.
 - **Never read:** `.credentials.json` or any OAuth token.
 
-Refresher files in the data dir (statusline only, see File Manifest):
+Refresher files in the data dir (see File Manifest):
 `fable-refresh.stamp` (last attempt, backoff), `fable-refresh.lock` (singleton
 lock held by the helper for its lifetime), `fable-refresh-settings.json`
 (`{"disableAllHooks": true}`, passed to `claude -p --settings`).
 
-The refresher is an internal, version-dependent best-effort fallback. It runs
-only when a valid cached Fable bucket already exists and is stale; it sends one
+The refresher is an internal, version-dependent best-effort fallback. The
+statusline starts it only when a valid cached Fable bucket already exists and is
+stale, the monitor while a desktop app session is on screen and the cache is
+stale or missing (`shared.spawn_usage_refresh`). It sends one
 `get_usage` control request without a prompt to `claude -p`. The child uses
 hooks-disabled settings, `--no-session-persistence`, and an environment without
 the `CLAUDECODE` nesting marker. A nonzero return code, communication error, or
 absence of a fresh valid cache after the request is a failed refresh; a
 communication error also cleans up the child process. `CC_AIO_MON_FABLE_REFRESH_SEC=0`
-disables spawning. Users must run `/usage` once to create a missing cache and
-again after switching accounts.
+disables spawning. Without a desktop app session on screen, users must run
+`/usage` once to create a missing cache and again after switching accounts.
+
+### Account limits of desktop app sessions — the same cache
+
+`shared.read_account_limits()` reads `utilization.five_hour` and
+`utilization.seven_day` (`{utilization, resets_at}`) from the same cache, with the
+same account check and validation, into the shape of the `rate_limits` field. A
+window that is `null` has no row. For a desktop app session the monitor shows the
+newer of this copy and the freshest statusline snapshot
+(`monitor._desktop_limits`); a copy older than 24 h is ignored, one older than
+30 minutes is dimmed with its age.
 
 ### Schema Version
 
@@ -845,8 +860,8 @@ No deprecated fields yet. When a field is retired:
 | `pulse.jsonl` | API stability log (persistence only — monitor displays from in-memory `get_pulse_snapshot()`) | pulse.py (worker) | pulse.py (startup seed), external tools | Atomic trim; non-atomic append | Trimmed to 500 lines @ 1 MB; startup cleanup drops >24h entries |
 | `monitor-crash.log` | Crash traceback | monitor (excepthook) | User (post-mortem) | None (diagnostic only) | Rotated to `.log.1` on every crash (v1.12.2+); size guard still applies for non-crash callers |
 | `monitor.lock` | Singleton lock | monitor | monitor (check at startup) | Atomic fcntl/msvcrt | Process lifetime; auto-released on exit |
-| `fable-refresh.stamp` | FBL refresh backoff (epoch of last attempt) | statusline | statusline | Atomic replace | Persistent, rewritten at most once per TTL |
-| `fable-refresh.lock` | FBL refresher singleton lock | statusline `--refresh-fable` | statusline `--refresh-fable` | Atomic fcntl/msvcrt | Helper lifetime |
+| `fable-refresh.stamp` | Usage refresh backoff (epoch of last attempt) | statusline, monitor | statusline, monitor | Atomic replace | Persistent, rewritten at most once per TTL |
+| `fable-refresh.lock` | Usage refresher singleton lock | statusline `--refresh-fable` | statusline `--refresh-fable` | Atomic fcntl/msvcrt | Helper lifetime |
 | `fable-refresh-settings.json` | `claude -p --settings` file (hooks disabled); reserved stem | statusline `--refresh-fable` | Claude Code CLI | Atomic replace | Persistent, rewritten per refresh |
 
 ---
@@ -908,6 +923,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.21.2\
-**Last Verified**: 2026-11-13  
+**Document Version**: 1.21.3\
+**Last Verified**: 2026-12-25  
 **Status**: Production

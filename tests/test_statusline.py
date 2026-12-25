@@ -1255,6 +1255,15 @@ class TestMaybeRefreshFable(unittest.TestCase):
             self.assertTrue(statusline._maybe_refresh_fable(_fbl(age_s=800), ttl=300, now=_NOW + 301))
         self.assertEqual(po.call_count, 2)
 
+    def test_missing_cache_is_due(self):
+        # The monitor asks for a desktop app session: no cache yet is no reason to wait.
+        with patch("statusline.subprocess.Popen") as po:
+            self.assertTrue(shared.spawn_usage_refresh(self.dd, None, ttl=300, now=_NOW))
+            self.assertFalse(shared.spawn_usage_refresh(self.dd, None, ttl=300, now=_NOW + 10))
+            self.assertFalse(shared.spawn_usage_refresh(self.dd, None, ttl=0, now=_NOW + 999))
+        self.assertEqual(pathlib.Path(po.call_args[0][0][1]).name, "statusline.py")
+        self.assertEqual(po.call_count, 1)
+
     def test_spawn_failure_is_swallowed(self):
         with patch("statusline.subprocess.Popen", side_effect=OSError("boom")):
             self.assertFalse(statusline._maybe_refresh_fable(_fbl(age_s=400), ttl=300, now=_NOW))
@@ -1284,7 +1293,7 @@ class TestRunFableRefresh(unittest.TestCase):
 
     def test_runs_get_usage_control_request(self):
         proc = self._proc()
-        with patch("statusline.read_fable_weekly", side_effect=[_fbl(age_s=400), _fbl(age_s=0)]), \
+        with patch("statusline.read_account_limits", side_effect=[None, {"age_s": 0.0}]), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc) as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "refreshed")
@@ -1304,7 +1313,7 @@ class TestRunFableRefresh(unittest.TestCase):
     def test_nonzero_exit_is_failure_and_releases_lock(self):
         proc = self._proc()
         proc.returncode = 1
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc):
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "error")
@@ -1313,16 +1322,16 @@ class TestRunFableRefresh(unittest.TestCase):
         holder.close()
 
     def test_zero_exit_without_fresh_cache_is_failure(self):
-        for after in (None, _fbl(age_s=400)):
+        for after in (None, {"age_s": 400.0}):
             with self.subTest(after=after), \
-                 patch("statusline.read_fable_weekly", side_effect=[_fbl(age_s=400), after]), \
+                 patch("statusline.read_account_limits", side_effect=[{"age_s": 400.0}, after]), \
                  patch("statusline.which_abs", return_value="/bin/claude"), \
                  patch("statusline.subprocess.Popen", return_value=self._proc()):
                 self.assertEqual(statusline.run_fable_refresh(ttl=300), "error")
 
     def test_usage_child_does_not_inherit_nested_session_marker(self):
         with patch.dict(os.environ, {"CLAUDECODE": "1", "FABLE_FIXTURE_ENV": "preserved"}), \
-             patch("statusline.read_fable_weekly", side_effect=[_fbl(age_s=400), _fbl(age_s=0)]), \
+             patch("statusline.read_account_limits", side_effect=[None, {"age_s": 0.0}]), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=self._proc()) as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "refreshed")
@@ -1333,7 +1342,7 @@ class TestRunFableRefresh(unittest.TestCase):
     def test_communication_error_kills_reaps_and_releases_lock(self):
         proc = self._proc()
         proc.communicate.side_effect = [OSError("fixture pipe error"), ("", "")]
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc), \
              patch("statusline._kill_tree") as kt:
@@ -1359,13 +1368,13 @@ class TestRunFableRefresh(unittest.TestCase):
             holder.close()
 
     def test_skips_when_already_refreshed(self):
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=5)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 5.0}), \
              patch("statusline.subprocess.Popen") as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "fresh")
         po.assert_not_called()
 
     def test_missing_claude_binary(self):
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value=None), \
              patch("statusline.subprocess.Popen") as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "no-claude")
@@ -1373,7 +1382,7 @@ class TestRunFableRefresh(unittest.TestCase):
 
     def test_timeout_kills_tree(self):
         proc = self._proc(timeout=True)
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc), \
              patch("statusline._kill_tree") as kt:

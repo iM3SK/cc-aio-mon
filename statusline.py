@@ -40,6 +40,7 @@ from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sani
                     strip_context_suffix, level_color, brn_color,
                     char_width,
                     read_fable_weekly, fable_display_state, FABLE_REFRESH_SEC, FABLE_SETTINGS_STEM,
+                    read_account_limits, spawn_usage_refresh,
                     STALE_DIM_SEC,
                     projects_config_path, load_projects_config, resolve_project,
                     effort_level, context_tokens,
@@ -421,56 +422,25 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
 # ---------------------------------------------------------------------------
 # Fable usage refresher — Claude Code rewrites `.claude.json`'s usage cache
 # only when something asks for usage (/usage). When our copy is older than the
-# TTL, the statusline spawns ONE detached `statusline.py --refresh-fable`, which
+# TTL, the statusline (and the monitor, for a desktop app session) spawns ONE
+# detached `statusline.py --refresh-fable`, which
 # sends a `get_usage` control request (no prompt) to a headless `claude -p`.
 # This internal protocol is version-dependent: success requires a fresh cache,
 # not just a successful process exit. Claude Code persists the fresh numbers;
 # our files are only a backoff stamp, a lock and hook-disabling settings.
 # ---------------------------------------------------------------------------
 FABLE_REFRESH_TIMEOUT = 20
-_FABLE_STAMP = "fable-refresh.stamp"
 _FABLE_LOCK = "fable-refresh.lock"
 _FABLE_SETTINGS = FABLE_SETTINGS_STEM + ".json"  # reserved stem, see shared.RESERVED_SIDS
-_DETACH_FLAGS = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                 | getattr(subprocess, "DETACHED_PROCESS", 0)
-                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if _IS_WIN else 0
 
 
 def _maybe_refresh_fable(entry, ttl=None, now=None):
-    """Spawn the detached refresher when the cached Fable bucket is older than
-    the TTL. Returns True when a child was spawned. Cheap when nothing is due:
-    one comparison, plus one stat when the cache is old. The backoff stamp
-    keeps concurrent statuslines from spawning in a burst; the child's
-    singleton lock guarantees at most one `claude` process at a time.
-    Accepted residual: the stamp check is not atomic, so statuslines of
-    several sessions firing in the same few milliseconds can each start a
-    helper — every extra helper exits on the lock (~50 ms) without running
-    `claude`, and the next chance is one TTL later."""
-    ttl = FABLE_REFRESH_SEC if ttl is None else ttl
-    if ttl <= 0 or not entry or _num(entry.get("age_s"), 0) <= ttl:
+    """Refresh the usage cache when the cached Fable bucket is older than the
+    TTL (spawn_usage_refresh). Accounts without the pool never pay for it here:
+    5HL and 7DL arrive on stdin. Returns True when a helper was spawned."""
+    if not entry:
         return False
-    t = time.time() if now is None else now
-    if not ensure_data_dir(DATA_DIR):
-        return False
-    stamp = DATA_DIR / _FABLE_STAMP
-    try:
-        last = float(stamp.read_text(encoding="utf-8").strip() or 0)
-    except (OSError, ValueError):
-        last = 0.0
-    if 0 < t - last < ttl:
-        return False
-    if not atomic_write_text(stamp, repr(t)):
-        return False
-    try:
-        subprocess.Popen(
-            [sys.executable, str(pathlib.Path(__file__).resolve()), "--refresh-fable"],
-            cwd=str(DATA_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True,
-            creationflags=_DETACH_FLAGS, start_new_session=not _IS_WIN,
-        )
-    except (OSError, ValueError):
-        return False
-    return True
+    return spawn_usage_refresh(DATA_DIR, _num(entry.get("age_s"), 0), ttl, now)
 
 
 def _kill_tree(proc):
@@ -506,8 +476,8 @@ def run_fable_refresh(ttl=None):
     if lock is None:
         return "locked"
     try:
-        cur = read_fable_weekly()
-        if cur is not None and _num(cur.get("age_s"), 0) <= ttl:
+        cur = read_account_limits()
+        if cur is not None and cur["age_s"] <= ttl:
             return "fresh"  # another refresher (or /usage) got there first
         # Absolute PATH entries only: the child runs with cwd=DATA_DIR, and
         # shutil.which on Windows would also look in the current directory.
@@ -549,8 +519,8 @@ def run_fable_refresh(ttl=None):
             return "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "error"
         if proc.returncode != 0:
             return "error"
-        updated = read_fable_weekly()
-        if updated is None or _num(updated.get("age_s"), ttl + 1) > ttl:
+        updated = read_account_limits()
+        if updated is None or updated["age_s"] > ttl:
             return "error"
         return "refreshed"
     finally:

@@ -388,8 +388,12 @@ def live_session_ids(ttl=2.0):
 # transcript (~/.claude/projects/<project>/<sid>.jsonl) is still written live.
 # The helpers below derive a snapshot-shaped dict from it, so render_frame can
 # draw the session. Values are estimates: cost from _MODELS pricing, context %
-# from the last request's input tokens. The transcript carries no API time, no
-# line counts and no rate limits.
+# from the last request's input tokens, API time from the request and response
+# timestamps. The transcript carries no line counts and no rate limits.
+#
+# When a session closes, Claude Code writes a cost-state record with its own
+# session total. What that total holds beyond the requests found on disk (agents
+# whose transcripts were deleted, background requests) is added to the cost.
 #
 # Claude Code writes one assistant record per content block and repeats the
 # request's usage on each of them, so usage is counted once per request
@@ -612,6 +616,7 @@ def _new_desktop_state(path, st):
         "msgs": OrderedDict(), "first_t": 0.0, "last_t": 0.0,
         "title": "", "ai_title": "", "cwd": "", "entrypoint": "",
         "requested": "", "effort": "", "permission_mode": "",
+        "reports": [], "agents": {}, "api_start": {}, "api_time": {},
         "built_at": None, "built": None,
     }
 
@@ -640,6 +645,56 @@ def _store_request(msgs, key, ts, model, u):
     }
 
 
+def _note_cost_report(reports, rec, t):
+    """Add a cost-state record (Claude Code's own session total, cumulative from
+    startTime) seen at transcript time `t` to `reports` as {"start", "count",
+    "after", "to", "usd"}: `usd` was spent after `after` up to `to`, and `count`
+    is the total itself. A count that started again (after a resume) is told by
+    its new start or by a lower total."""
+    count = nonnegative_number(rec.get("totalCostUSD"))
+    if count is None or t < MIN_EPOCH:
+        return
+    start = _num(rec.get("startTime")) / 1000
+    since = start - 1 if start > 0 else 0.0  # the first request may share its second
+    last = reports[-1] if reports else None
+    goes_on = last is not None and start == last["start"] and count >= last["count"]
+    usd = count - last["count"] if goes_on else count
+    if goes_on and t <= last["to"]:
+        last.update(count=count, usd=last["usd"] + usd)
+        return
+    reports.append({"start": start, "count": count, "usd": usd, "to": t,
+                    "after": max(since, last["to"]) if last else since})
+
+
+def _unlisted_costs(reports, reqs):
+    """[(report, usd)]: how much the reported session totals exceed the cost of
+    the requests on disk in the time each report covers."""
+    out = []
+    carry = 0.0
+    for rep in reports:
+        if rep["usd"] == rep["count"]:
+            carry = 0.0  # a new count
+        listed = sum(sum(_request_cost(m).values()) for m in reqs
+                     if rep["after"] < m["t"] <= rep["to"])
+        gap = carry + rep["usd"] - listed
+        # A request the total of the next report counts: settle it there.
+        carry = min(0.0, gap)
+        if gap > 0:
+            out.append((rep, gap))
+    return out
+
+
+def _agents_missing(state, ledgers):
+    """How many agent runs (an agent or a workflow) the transcript started have
+    no transcript on disk and are not covered by a reported session total."""
+    covered = state["reports"][-1]["to"] if state["reports"] else 0.0
+    names = set()
+    for led in ledgers:
+        p = pathlib.Path(led["path"])
+        names.update((p.stem, p.parent.name))
+    return sum(1 for name, t in state["agents"].items() if t > covered and name not in names)
+
+
 def _ingest_desktop_record(state, rec):
     ts = _parse_ts(rec.get("timestamp"))
     if ts >= MIN_EPOCH:
@@ -647,6 +702,14 @@ def _ingest_desktop_record(state, rec):
             state["first_t"] = ts
         state["last_t"] = max(state["last_t"], ts)
     rtype = rec.get("type")
+    if rtype == "cost-state":
+        _note_cost_report(state["reports"], rec, state["last_t"])
+    elif rtype == "api-request" and isinstance(rec.get("id"), str) and ts >= MIN_EPOCH:
+        state["api_start"].setdefault(rec["id"], ts)
+    launch = as_dict(rec.get("toolUseResult"))
+    for key, prefix in (("agentId", "agent-"), ("runId", "")):
+        if isinstance(launch.get(key), str) and _SID_RE.match(launch[key]):
+            state["agents"][prefix + launch[key]] = ts
     if not state["entrypoint"] and isinstance(rec.get("entrypoint"), str):
         state["entrypoint"] = rec["entrypoint"]
     if isinstance(rec.get("cwd"), str) and rec["cwd"]:
@@ -663,6 +726,10 @@ def _ingest_desktop_record(state, rec):
     elif rtype == "assistant" and not rec.get("isSidechain"):
         if isinstance(rec.get("effort"), str) and rec["effort"]:
             state["effort"] = rec["effort"]
+        ref = rec.get("requestRef")
+        if isinstance(ref, str) and ts >= state["api_start"].get(ref, float("inf")):
+            # The last record of a response closes its request.
+            state["api_time"][ref] = ts - state["api_start"][ref]
         msg = as_dict(rec.get("message"))
         model = msg.get("model")
         if not isinstance(model, str) or not model or model.startswith("<"):
@@ -687,9 +754,11 @@ def _desktop_ctx_size(state, model_id, ctx_tokens=0):
     return AUTO_COMPACT_WINDOW if ctx_tokens <= AUTO_COMPACT_WINDOW else window
 
 
-def _sum_requests(msgs, extra=(), skipped=0):
+def _sum_requests(msgs, extra=(), skipped=0, unlisted=0.0, missing=0):
     """Session cost breakdown over the main transcript's requests (`msgs`) and
-    its subagents' (`extra`); `skipped` counts subagent files left out."""
+    its subagents' (`extra`); `skipped` counts subagent files left out,
+    `unlisted` is the reported cost no request on disk accounts for and
+    `missing` the agents without a transcript that nothing accounts for."""
     sc = {k: 0 for k in ("input", "output", "cache_read", "cache_write",
                          "web_search_requests", "web_fetch_requests", "cache_1h", "cache_5m")}
     cost = {k: 0.0 for k in ("input", "output", "cache_read", "cache_write")}
@@ -710,7 +779,9 @@ def _sum_requests(msgs, extra=(), skipped=0):
                 unpriced.add(_sanitize(m["model"]) or "?")
     out = {k: int(v) for k, v in sc.items()}
     out.update({"cost_" + k: v for k, v in cost.items()})
-    out["cost_total"] = sum(cost.values())
+    out["cost_total"] = sum(cost.values()) + unlisted
+    out["cost_unlisted"] = unlisted
+    out["agents_missing"] = missing
     out["cost_subagents"] = sub_cost
     out["subagents_skipped"] = skipped
     out["unpriced"] = sorted(unpriced)
@@ -721,7 +792,7 @@ def _request_cost(m):
     return _usage_cost(m["model"], m["speed"], m["in"], m["out"], m["cr"], m["cw"], m["cw1h"])
 
 
-def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0):
+def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0):
     """Snapshot-shaped dict + rate history from the parsed transcript state and
     the subagents' requests (`extra`; they count toward cost, never toward the
     context). The snapshot also carries _session_cost, the breakdown the cost
@@ -731,11 +802,12 @@ def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0):
         return None
     last = msgs[-1]
     window = _desktop_ctx_size(state, last["model"], last["in"] + last["cr"] + last["cw"])
-    session_cost = _sum_requests(msgs, extra, skipped)
+    unlisted = sum(usd for _rep, usd in _unlisted_costs(state["reports"], [*msgs, *extra]))
+    session_cost = _sum_requests(msgs, extra, skipped, unlisted, missing)
     timeline = [(m, (m["in"] + m["cr"] + m["cw"]) / window * 100) for m in msgs]
     if extra:
         timeline = sorted(timeline + [(m, None) for m in extra], key=lambda e: e[0]["t"])
-    cost = 0.0
+    cost = unlisted  # from the start: it must not look like a burst in BRN
     hist = []
     after_sub = False
     for m, pct in timeline:
@@ -772,7 +844,10 @@ def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0):
                 "cache_creation_input_tokens": int(last["cw"]),
             },
         },
-        "cost": {"total_cost_usd": cost, "total_duration_ms": dur_ms},
+        # API time covers the main conversation; older transcripts lack it.
+        "cost": {"total_cost_usd": cost, "total_duration_ms": dur_ms,
+                 **({"total_api_duration_ms": sum(state["api_time"].values()) * 1000}
+                    if state["api_time"] else {})},
         # Same shape as the statusline field; permission_mode has no statusline
         # counterpart and comes from the latest prompt record.
         "effort": {"level": _sanitize(state["effort"])} if state["effort"] else {},
@@ -797,8 +872,9 @@ _USAGE_TAIL_CHECK = 64                # bytes before the offset that must still 
 _ledger_rev = itertools.count(1)      # unique content version for each ledger change
 
 
-def _read_usage_file(path, budget):
+def _read_usage_file(path, budget, files=_usage_files):
     """Return (ledger or None, bytes_read, complete) for one transcript.
+    `files` is the ledger cache; each thread uses its own.
 
     At most `budget` bytes are read; complete=False means the rest follows on
     the next call. Transcripts are append-only; a replaced or truncated file, or
@@ -811,10 +887,10 @@ def _read_usage_file(path, budget):
     if not stat.S_ISREG(st.st_mode) or st.st_size > TRANSCRIPT_MAX_BYTES:
         return None, 0, True
     key = str(path)
-    led = _usage_files.get(key)
+    led = files.get(key)
     sig = (st.st_size, st.st_mtime_ns)
     if led is not None and led["sig"] == sig and led["ident"] == (st.st_ino, st.st_dev):
-        _usage_files.move_to_end(key)
+        files.move_to_end(key)
         return led, 0, True
     if budget <= 0:
         return led, 0, False
@@ -831,13 +907,14 @@ def _read_usage_file(path, budget):
             else:
                 led = None
             if led is None:
-                led = {"ident": (st.st_ino, st.st_dev), "offset": 0, "tail": b"",
-                       "sig": None, "msgs": OrderedDict(), "rev": next(_ledger_rev)}
+                led = {"path": key, "ident": (st.st_ino, st.st_dev), "offset": 0, "tail": b"",
+                       "sig": None, "msgs": OrderedDict(), "rev": next(_ledger_rev),
+                       "last_t": 0.0, "reports": []}
                 fh.seek(0)
-            _usage_files[key] = led
-            _usage_files.move_to_end(key)
-            while len(_usage_files) > _USAGE_FILES_MAX:
-                _usage_files.popitem(last=False)
+            files[key] = led
+            files.move_to_end(key)
+            while len(files) > _USAGE_FILES_MAX:
+                files.popitem(last=False)
             want = st.st_size - led["offset"]
             raw = fh.read(min(want, budget))
     except OSError:
@@ -856,8 +933,13 @@ def _read_usage_file(path, budget):
         led["tail"] = (led["tail"] + raw[:end])[-_USAGE_TAIL_CHECK:]
         for line in raw[:end].split(b"\n"):
             rec = json_object(line) if line.lstrip()[:1] == b"{" else None
-            if rec is not None and rec.get("type") == "assistant":
+            if rec is None:
+                continue
+            led["last_t"] = max(led["last_t"], _parse_ts(rec.get("timestamp")))
+            if rec.get("type") == "assistant":
                 _ingest_usage_record(led, rec)
+            elif rec.get("type") == "cost-state":
+                _note_cost_report(led["reports"], rec, led["last_t"])
     if complete:
         led["sig"] = sig
     return led, used, complete
@@ -878,20 +960,23 @@ def _ingest_usage_record(led, rec):
     _store_request(led["msgs"], key, _parse_ts(rec.get("timestamp")), model, u)
 
 
-def _subagent_ledgers(transcript_path, budget):
+def _subagent_ledgers(transcript_path, budget, cache=_usage_files):
     """Ledgers of the session's subagent transcripts, reading at most `budget`
-    bytes. Returns (ledgers, skipped_files, complete)."""
+    bytes. A transcript deleted after it was read keeps its ledger: its cost was
+    still spent. Returns (ledgers, skipped_files, complete)."""
+    path = pathlib.Path(transcript_path)
     d = _subagents_dir_for(transcript_path)
-    if d is None:
-        return [], 0, True
     try:
-        files = _subagent_files(d)
+        files = _subagent_files(d) if d is not None else []
     except OSError:
-        return [], 0, True
+        files = []
+    present = {str(f) for f in files}
+    prefix = str(path.parent / path.stem / "subagents") + os.sep
+    ledgers = [led for key, led in cache.items()
+               if key.startswith(prefix) and key not in present and not os.path.lexists(key)]
     skipped = max(0, len(files) - _SUBAGENT_COST_CAP)
-    ledgers = []
     for f in files[:_SUBAGENT_COST_CAP]:
-        led, used, done = _read_usage_file(f, budget)
+        led, used, done = _read_usage_file(f, budget, cache)
         budget -= used
         if not done:
             return ledgers, skipped, False
@@ -914,6 +999,53 @@ def _subagent_requests(ledgers, main_keys):
             elif key not in seen:
                 seen.add(key)
                 out.append(m)
+    return out
+
+
+_window_files = OrderedDict()         # ledgers of transcript_costs (cost-scan thread only)
+
+
+def transcript_costs(cutoffs, exclude=()):
+    """Estimated cost since each epoch in `cutoffs`, over every session in the
+    projects folder except the IDs in `exclude` (counted from their statusline
+    history). A request counts at its own time and once across transcripts (a
+    fork repeats its parent's); cost known only from a session total counts at
+    the time of that total. Reads whole files: for a background thread."""
+    out = [0.0] * len(cutoffs)
+    root = _safe_claude_projects_root()
+    if root is None:
+        return out
+    seen = set()
+    for f in itertools.islice(root.glob("*/*.jsonl"), _DESKTOP_STAT_CAP):
+        if f.stem in exclude or f.stem in RESERVED_SIDS or not _SID_RE.match(f.stem):
+            continue
+        path = _safe_transcript_path(str(f))
+        try:
+            if path is None or path.stat().st_mtime < min(cutoffs):
+                continue
+        except OSError:
+            continue
+        done = False
+        while not done:
+            led, _used, done = _read_usage_file(path, _DESKTOP_READ_BUDGET, _window_files)
+        if led is None:
+            continue
+        done = False
+        while not done:
+            ledgers, _skipped, done = _subagent_ledgers(str(path), _DESKTOP_READ_BUDGET, _window_files)
+        reqs = {f"{path}{k}" if k.startswith("#") else k: m for k, m in led["msgs"].items()}
+        for i, m in enumerate(_subagent_requests(ledgers, led["msgs"])):
+            reqs[f"{path}/{i}"] = m
+        spent = [((rep["start"], rep["count"]), rep["to"], usd)
+                 for rep, usd in _unlisted_costs(led["reports"], reqs.values())]
+        spent += [(k, m["t"], sum(_request_cost(m).values())) for k, m in reqs.items()]
+        for key, t, usd in spent:
+            if key in seen:
+                continue
+            seen.add(key)
+            for i, cutoff in enumerate(cutoffs):
+                if t >= cutoff:
+                    out[i] += usd
     return out
 
 
@@ -980,7 +1112,8 @@ def load_desktop_state(sid, path):
     built_at = (state["offset"], skipped, tuple(led["rev"] for led in ledgers))
     if state["built_at"] != built_at or state["built"] is None:
         extra = _subagent_requests(ledgers, state["msgs"])
-        state["built"] = _build_desktop_snapshot(sid, state, st.st_mtime, extra, skipped)
+        missing = max(0, _agents_missing(state, ledgers) - skipped)
+        state["built"] = _build_desktop_snapshot(sid, state, st.st_mtime, extra, skipped, missing)
         state["built_at"] = built_at
     elif state["built"] is not None:
         state["built"][0]["_mtime"] = st.st_mtime

@@ -57,7 +57,7 @@ DATA_DIR = pathlib.Path(tempfile.gettempdir()) / DATA_DIR_NAME
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 # Single source of truth for app version — imported by monitor.py, pulse.py, update.py
-VERSION = "1.21.2"
+VERSION = "1.21.3"
 
 # File-IPC contract version. Statusline writes this field on every snapshot
 # and history entry; bumped when the JSON shape changes incompatibly. Monitor's
@@ -914,6 +914,10 @@ CLAUDE_JSON_MAX = 8 * MAX_FILE_SIZE  # .claude.json grows with per-project histo
 FABLE_MAX_AGE = SECONDS_1D           # older cache → hide the row entirely
 FABLE_REFRESH_DEFAULT = 300
 FABLE_REFRESH_MIN = 60               # never refresh more often than CC throttles its own writes
+USAGE_REFRESH_STAMP = "fable-refresh.stamp"  # last refresh attempt (backoff)
+_DETACH_FLAGS = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                 | getattr(subprocess, "DETACHED_PROCESS", 0)
+                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if sys.platform == "win32" else 0
 _FABLE_NAME_RE = re.compile(r"^fable\b", re.IGNORECASE)
 _ISO_FRAC_RE = re.compile(r"\.(\d+)(?=[+-]\d\d:\d\d$|$)")
 
@@ -1139,12 +1143,9 @@ def _fable_finite_number(value) -> Optional[float]:
     return number if math.isfinite(number) else None
 
 
-def extract_fable_weekly(doc) -> Optional[dict]:
-    """Pure: pick the Fable weekly bucket out of a parsed .claude.json.
-
-    Returns {"used_percentage", "resets_at", "fetched_at"} or None when the
-    cache is absent, malformed, belongs to another account, or carries no
-    Fable bucket (plans without the pool)."""
+def _usage_cache_of(doc) -> Optional[dict]:
+    """cachedUsageUtilization of a parsed .claude.json, or None when it is
+    absent, malformed or written for another account."""
     if not isinstance(doc, dict):
         return None
     cache = doc.get("cachedUsageUtilization")
@@ -1155,6 +1156,41 @@ def extract_fable_weekly(doc) -> Optional[dict]:
         cur, cached = acct.get("accountUuid"), cache.get("accountUuid")
         if cur and cached and cur != cached:
             return None  # cache written while another account was logged in
+    return cache
+
+
+def extract_account_limits(doc) -> Optional[dict]:
+    """Pure: the account's 5-hour and 7-day windows out of a parsed .claude.json.
+
+    Returns {"fetched_at", "rate_limits"}; rate_limits has the statusline
+    field's shape and holds only the windows the account reports. None when the
+    cache is unusable (see _usage_cache_of) or carries no fetch time."""
+    cache = _usage_cache_of(doc)
+    if cache is None:
+        return None
+    fetched_ms = _fable_finite_number(cache.get("fetchedAtMs"))
+    if fetched_ms is None or fetched_ms <= 0:
+        return None
+    util = as_dict(cache.get("utilization"))
+    limits = {}
+    for key in ("five_hour", "seven_day"):
+        window = as_dict(util.get(key))
+        pct = _fable_finite_number(window.get("utilization"))
+        if pct is not None:
+            limits[key] = {"used_percentage": max(0, min(100, pct)),
+                           "resets_at": iso_to_epoch(window.get("resets_at"))}
+    return {"fetched_at": fetched_ms / 1000.0, "rate_limits": limits}
+
+
+def extract_fable_weekly(doc) -> Optional[dict]:
+    """Pure: pick the Fable weekly bucket out of a parsed .claude.json.
+
+    Returns {"used_percentage", "resets_at", "fetched_at"} or None when the
+    cache is absent, malformed, belongs to another account, or carries no
+    Fable bucket (plans without the pool)."""
+    cache = _usage_cache_of(doc)
+    if cache is None:
+        return None
     util = cache.get("utilization")
     limits = util.get("limits") if isinstance(util, dict) else None
     if not isinstance(limits, list):
@@ -1184,25 +1220,78 @@ def extract_fable_weekly(doc) -> Optional[dict]:
 _fable_cache: dict = {}
 
 
-def read_fable_weekly(path=None, now=None) -> Optional[dict]:
-    """Current Fable bucket as {"used_percentage", "resets_at", "age_s"} or None.
-    `age_s` is how old Claude Code's cached copy is; display rules live in
-    fable_display_state(). Never raises."""
+def _read_usage_cache(path=None) -> dict:
+    """{"entry": Fable bucket, "account": account limits} from Claude Code's
+    usage cache, parsed once per file version. Empty when unreadable."""
     try:
         p = pathlib.Path(path) if path is not None else claude_json_path()
         st = p.stat()
     except (OSError, TypeError, ValueError, OverflowError):
-        return None
+        return {}
     key = (str(p), st.st_mtime_ns, st.st_size)
-    if _fable_cache.get("key") == key:
-        entry = _fable_cache.get("entry")
-    else:
-        entry = None
+    if _fable_cache.get("key") != key:
         raw = safe_read(p, CLAUDE_JSON_MAX)
-        if raw is not None:
-            entry = extract_fable_weekly(json_object(raw))
+        doc = json_object(raw) if raw is not None else None
         _fable_cache.clear()
-        _fable_cache.update({"key": key, "entry": entry})
+        _fable_cache.update({"key": key, "entry": extract_fable_weekly(doc),
+                             "account": extract_account_limits(doc)})
+    return _fable_cache
+
+
+def read_account_limits(path=None, now=None) -> Optional[dict]:
+    """The account's limits from Claude Code's usage cache as {"rate_limits",
+    "fetched_at", "age_s"}, or None. Never raises."""
+    acct = _read_usage_cache(path).get("account")
+    if acct is None:
+        return None
+    t = time.time() if now is None else now
+    return dict(acct, age_s=max(0.0, t - acct["fetched_at"]))
+
+
+def spawn_usage_refresh(data_dir, age_s, ttl=None, now=None) -> bool:
+    """Start the detached `statusline.py --refresh-fable` helper when Claude
+    Code's usage cache is older than the TTL (`age_s` None = no cache yet).
+    Returns True when a child was spawned. Cheap when nothing is due: one
+    comparison, plus one small read when the cache is old. The backoff stamp
+    keeps concurrent statuslines and monitors from spawning in a burst; the
+    child's singleton lock guarantees at most one `claude` process at a time.
+    Accepted residual: the stamp check is not atomic, so processes firing in
+    the same few milliseconds can each start a helper — every extra helper
+    exits on the lock (~50 ms) without running `claude`, and the next chance is
+    one TTL later."""
+    ttl = FABLE_REFRESH_SEC if ttl is None else ttl
+    if ttl <= 0 or (age_s is not None and age_s <= ttl):
+        return False
+    t = time.time() if now is None else now
+    if not ensure_data_dir(data_dir):
+        return False
+    stamp = data_dir / USAGE_REFRESH_STAMP
+    try:
+        last = float(stamp.read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        last = 0.0
+    if 0 < t - last < ttl:
+        return False
+    if not atomic_write_text(stamp, repr(t)):
+        return False
+    helper = pathlib.Path(__file__).resolve().parent / "statusline.py"
+    try:
+        subprocess.Popen(
+            [sys.executable, str(helper), "--refresh-fable"],
+            cwd=str(data_dir), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+            creationflags=_DETACH_FLAGS, start_new_session=sys.platform != "win32",
+        )
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def read_fable_weekly(path=None, now=None) -> Optional[dict]:
+    """Current Fable bucket as {"used_percentage", "resets_at", "age_s"} or None.
+    `age_s` is how old Claude Code's cached copy is; display rules live in
+    fable_display_state(). Never raises."""
+    entry = _read_usage_cache(path).get("entry")
     if entry is None:
         return None
     t = time.time() if now is None else now

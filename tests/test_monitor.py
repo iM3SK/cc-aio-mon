@@ -15,12 +15,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import patch, MagicMock
 
 import shared
@@ -829,7 +830,7 @@ class TestCachedCrossSessionCosts(unittest.TestCase):
         from unittest.mock import patch
         gate = threading.Event()
 
-        def blocked_calc():
+        def blocked_calc(counted=None):
             gate.wait(2.0)
             return (0.0, 0.0)
 
@@ -5522,6 +5523,21 @@ class TestJsonReadersRejectInvalidShapes(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # Desktop app sessions — transcript-only sessions + two-section picker
 # ---------------------------------------------------------------------------
+_projects_patch = None
+
+
+def setUpModule():
+    # The cost-scan thread reads transcripts: never the developer's own ones.
+    global _projects_patch
+    _projects_patch = patch.object(transcripts, "CLAUDE_PROJECTS_DIR",
+                                   pathlib.Path(tempfile.gettempdir()) / "cc-aio-mon-no-projects")
+    _projects_patch.start()
+
+
+def tearDownModule():
+    _projects_patch.stop()
+
+
 def _desk_rec(rtype, ts="2026-11-13T20:00:00.000Z", **extra):
     rec = {"type": rtype, "timestamp": ts, "sessionId": "x"}
     rec.update(extra)
@@ -5829,6 +5845,164 @@ class TestDesktopSessions(unittest.TestCase):
         self.assertIn("API: n/a", plain)
         self.assertIn("est.", plain)
         self.assertIn("Rate limits: n/a (desktop app)", plain)
+
+    def _cost_state(self, total, start="2026-11-13T19:59:59Z"):
+        # Claude Code writes the record without a timestamp.
+        return json.dumps({"type": "cost-state", "totalCostUSD": total,
+                           "startTime": transcripts._parse_ts(start) * 1000})
+
+    def test_api_time_from_request_and_response(self):
+        p = self._write("desk-1", [
+            _desk_rec("api-request", "2026-11-13T20:00:00.000Z", id="r1"),
+            self._with(_desk_assistant("m1", "2026-11-13T20:00:04.000Z", input_tokens=5), requestRef="r1"),
+            self._with(_desk_assistant("m1", "2026-11-13T20:00:10.000Z", input_tokens=5), requestRef="r1"),
+            _desk_rec("api-request", "2026-11-13T20:00:30.000Z", id="r2"),
+            self._with(_desk_assistant("m2", "2026-11-13T20:00:40.000Z", input_tokens=5), requestRef="r2"),
+            _desk_rec("api-request", "2026-11-13T20:00:40.000Z", id="r3"),  # still waiting
+            self._with(_desk_assistant("m4", "2026-11-13T20:00:40.000Z", input_tokens=5), requestRef="other"),
+        ])
+        data, hist = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(data["cost"]["total_api_duration_ms"], 20_000, places=3)
+        with patch.object(monitor, "cached_cross_session_costs", return_value=(0.0, 0.0)):
+            plain = _ANSI_RE.sub("", "\n".join(render_frame(data, hist, 100, 60)))
+        self.assertRegex(plain, r"APR .* 50\.0%")
+        self.assertRegex(plain, r"API: 20s est\.")
+
+    def test_session_total_adds_what_no_transcript_holds(self):
+        p = self._basic()
+        listed = transcripts.load_desktop_state("desk-1", str(p))[0]["cost"]["total_cost_usd"]
+        self._write("desk-1", [self._cost_state(listed + 3.0)], mode="a")
+        data, hist = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(data["cost"]["total_cost_usd"], listed + 3.0)
+        self.assertAlmostEqual(data["_session_cost"]["cost_unlisted"], 3.0)
+        # Not a burst: BRN sees only the listed requests.
+        self.assertAlmostEqual(hist[-1]["cost"]["total_cost_usd"], listed + 3.0)
+        self.assertLess(hist[-1]["cost"]["total_cost_usd"] - hist[0]["cost"]["total_cost_usd"], listed)
+        modal = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(data, hist, 100, 90)))
+        self.assertIn("known only from Claude Code's session total", modal)
+        # A repeat of the same total changes nothing; a later request comes on top.
+        self._write("desk-1", [self._cost_state(listed + 3.0),
+                               _desk_assistant("m3", "2026-11-13T20:10:00.000Z", output_tokens=100_000)], mode="a")
+        data, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(data["cost"]["total_cost_usd"], listed + 3.0 + 2.0)
+
+    def test_session_total_that_restarts_adds_up(self):
+        def req(mid, ts):  # $1 each
+            return _desk_assistant(mid, ts, output_tokens=50_000)
+        p = self._write("desk-1", [
+            req("m1", "2026-11-13T20:00:00.000Z"), self._cost_state(4.0),
+            req("m2", "2026-11-13T20:10:00.000Z"), self._cost_state(6.0),      # goes on: +2
+            req("m3", "2026-11-13T20:20:00.000Z"), self._cost_state(1.5),      # restarted from zero
+            req("m4", "2026-11-13T21:00:00.000Z"),
+            self._cost_state(5.0, start="2026-11-13T20:59:59Z")])              # new start
+        data, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(data["cost"]["total_cost_usd"], 6.0 + 1.5 + 5.0)
+
+    def test_request_counted_by_the_next_total_is_not_added_twice(self):
+        p = self._write("desk-1", [
+            _desk_assistant("m1", "2026-11-13T20:00:00.000Z", output_tokens=50_000),  # $1
+            _desk_assistant("m2", "2026-11-13T20:01:00.000Z", output_tokens=50_000),  # $1
+            self._cost_state(1.0),
+            _desk_rec("user", "2026-11-13T20:02:00.000Z"), self._cost_state(2.0)])
+        data, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(data["cost"]["total_cost_usd"], 2.0)
+
+    def test_session_total_below_the_estimate_is_ignored(self):
+        p = self._basic()
+        listed = transcripts.load_desktop_state("desk-1", str(p))[0]["cost"]["total_cost_usd"]
+        self._write("desk-1", [self._cost_state(0.0), json.dumps({"type": "cost-state", "totalCostUSD": "x"})],
+                    mode="a")
+        data, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(data["cost"]["total_cost_usd"], listed)
+
+    def test_deleted_agent_keeps_its_cost(self):
+        p = self._basic()
+        agents = p.parent / "desk-1" / "subagents"
+        agents.mkdir(parents=True)
+        (agents / "agent-a1.jsonl").write_text(
+            _desk_assistant("s1", "2026-11-13T20:06:00.000Z", output_tokens=50_000) + "\n", encoding="utf-8")
+        one = transcripts.load_desktop_state("desk-1", str(p))[0]["_session_cost"]
+        self.assertAlmostEqual(one["cost_subagents"], 1.0)
+        shutil.rmtree(agents)
+        self._write("desk-1", [_desk_rec("user", toolUseResult={"agentId": "a1"})], mode="a")
+        two = transcripts.load_desktop_state("desk-1", str(p))[0]["_session_cost"]
+        self.assertAlmostEqual(two["cost_subagents"], 1.0)
+        self.assertEqual(two["agents_missing"], 0)
+
+    def test_agents_without_transcript_are_reported(self):
+        p = self._basic()
+        wf = p.parent / "desk-1" / "subagents" / "workflows" / "wf_ok"
+        wf.mkdir(parents=True)
+        (wf / "agent-w.jsonl").write_text(
+            _desk_assistant("s1", "2026-11-13T20:06:00.000Z", output_tokens=1) + "\n", encoding="utf-8")
+        at = "2026-11-13T20:06:00.000Z"
+        self._write("desk-1", [_desk_rec("user", at, toolUseResult={"agentId": "gone"}),
+                               _desk_rec("user", at, toolUseResult={"runId": "wf_gone"}),
+                               _desk_rec("user", at, toolUseResult={"runId": "wf_ok"}),
+                               _desk_rec("user", at, toolUseResult={"agentId": "../x"})], mode="a")
+        data, hist = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertEqual(data["_session_cost"]["agents_missing"], 2)
+        with patch.object(monitor, "cached_cross_session_costs", return_value=(0.0, 0.0)):
+            plain = _ANSI_RE.sub("", "\n".join(render_frame(data, hist, 100, 60)))
+        self.assertIn("est., 2 agent runs missing", plain)
+        modal = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(data, hist, 100, 90)))
+        self.assertIn("Not counted: 2 agent runs without a transcript", modal)
+        # Claude Code's own total covers them.
+        self._write("desk-1", [self._cost_state(9.0)], mode="a")
+        data, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertEqual(data["_session_cost"]["agents_missing"], 0)
+
+    def test_transcript_costs_windows_and_exclusion(self):
+        def req(mid, ts):  # $1 each
+            return _desk_assistant(mid, ts, output_tokens=50_000)
+        p = self._write("desk-1", [req("old", "2026-11-01T12:00:00Z"), req("wk", "2026-11-10T12:00:00Z"),
+                                   req("td", "2026-11-13T12:00:00Z"), self._cost_state(5.0, "2026-11-01T11:00:00Z")])
+        self._write("fork", [req("td", "2026-11-13T12:00:00Z"), req("own", "2026-11-13T13:00:00Z")])
+        self._write("cli-1", [req("cli", "2026-11-13T12:00:00Z")])
+        agents = p.parent / "desk-1" / "subagents"
+        agents.mkdir(parents=True)
+        (agents / "agent-a.jsonl").write_text(req("ag", "2026-11-13T11:00:00Z") + "\n", encoding="utf-8")
+        cut = [transcripts._parse_ts(t) for t in ("2026-11-13T00:00:00Z", "2026-11-07T00:00:00Z")]
+        # Listed: td + own + agent today, wk this week; the total adds $1 at its own time.
+        for _ in range(2):  # the second pass reads nothing new
+            today, week = transcripts.transcript_costs(cut, exclude={"cli-1"})
+            self.assertAlmostEqual(today, 4.0)
+            self.assertAlmostEqual(week, 5.0)
+        with patch.object(transcripts, "CLAUDE_PROJECTS_DIR", self.root / "none"):
+            self.assertEqual(transcripts.transcript_costs(cut), [0.0, 0.0])
+
+    def test_cost_scan_adds_sessions_without_history(self):
+        now = time.time()
+        iso = datetime.fromtimestamp(now, timezone.utc).isoformat()
+        for sid in ("desk-1", "cli-1"):
+            self._write(sid, [_desk_assistant(sid, iso, output_tokens=50_000)])  # $1
+        with tempfile.TemporaryDirectory() as td, patch.object(monitor, "DATA_DIR", pathlib.Path(td)), \
+             patch.dict(monitor._cost_cache):
+            (pathlib.Path(td) / "cli-1.jsonl").write_text("".join(
+                json.dumps({"t": now - 2 + i, "cost": {"total_cost_usd": 7.0 * i}}) + "\n" for i in range(2)),
+                encoding="utf-8")
+            monitor._cost_scan_worker()
+            self.assertAlmostEqual(monitor._cost_cache["week"], 8.0)  # cli-1 counts once, from its history
+            self.assertTrue(monitor._cost_cache["est"])
+
+    def test_desktop_limits_take_the_newer_source(self):
+        acct = {"rate_limits": {"seven_day": {"used_percentage": 12, "resets_at": 0}},
+                "fetched_at": 1_000_000.0, "age_s": 60.0}
+        cli = {"five_hour": {"used_percentage": 5, "resets_at": 0}}
+        with patch.object(monitor, "read_account_limits", return_value=acct):
+            self.assertEqual(monitor._desktop_limits(None, None), (acct["rate_limits"], 1_000_000.0))
+            self.assertEqual(monitor._desktop_limits(cli, 999_999.0), (acct["rate_limits"], 1_000_000.0))
+            self.assertEqual(monitor._desktop_limits(cli, 1_000_001.0), (cli, 1_000_001.0))
+        for bad in (None, dict(acct, rate_limits={}), dict(acct, age_s=90_000.0)):
+            with patch.object(monitor, "read_account_limits", return_value=bad):
+                self.assertEqual(monitor._desktop_limits(cli, 5.0), (cli, 5.0))
+
+    def test_desktop_refresh_asks_without_a_cache_and_when_old(self):
+        with patch.object(monitor, "spawn_usage_refresh") as spawn:
+            for acct, age in ((None, None), ({"age_s": 400.0}, 400.0)):
+                with patch.object(monitor, "read_account_limits", return_value=acct):
+                    monitor._refresh_desktop_limits()
+                spawn.assert_called_with(monitor.DATA_DIR, age)
 
     def test_render_frame_narrow_keeps_line_ends(self):
         p = self._basic()
