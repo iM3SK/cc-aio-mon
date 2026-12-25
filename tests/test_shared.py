@@ -2057,6 +2057,17 @@ class TestEffortLevel(unittest.TestCase):
         self.assertEqual(len(level), shared.EFFORT_LEVEL_MAX)
 
 
+class TestPowerShellScripts(unittest.TestCase):
+    def test_scripts_are_ascii(self):
+        # Windows PowerShell 5.1 reads a script without a BOM as ANSI. The last
+        # byte of a UTF-8 em dash is then a curly quote, which ends the string.
+        scripts = sorted(pathlib.Path(shared.__file__).parent.glob("*.ps1"))
+        self.assertTrue(scripts)
+        for path in scripts:
+            with self.subTest(script=path.name):
+                self.assertTrue(path.read_bytes().isascii())
+
+
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False)
     sys.exit(0 if result.result.wasSuccessful() else 1)
