@@ -3027,6 +3027,39 @@ class TestCollectWarningsCTFMin(unittest.TestCase):
         ctf = [w for w in warns if "CTF" in w]
         self.assertTrue(ctf)
         self.assertIn("<6m", ctf[0])
+        # 7.45 min left is not "under 7 minutes".
+        self.assertEqual(collect_warnings({"context_window": {"used_percentage": 77.5}}, None, 3.02), ["CTF <8m"])
+
+    def test_warnings_end_with_the_activity(self):
+        data = _full_data()
+        data["context_window"]["used_percentage"] = 80
+
+        def frame(idle, **last):
+            end = time.time() - idle
+            hist = [{"t": end - 120, "cost": {"total_cost_usd": 0.0}, "context_window": {"used_percentage": 60}},
+                    {"t": end, "cost": {"total_cost_usd": 100.0}, "context_window": {"used_percentage": 80}}]
+            hist += [dict({"t": time.time()}, **last)] if last else []
+            with patch.object(monitor, "cached_cross_session_costs", return_value=(0.0, 0.0)):
+                return _ANSI_RE.sub("", "\n".join(render_frame(data, hist, 100, 60)))
+        busy, idle = frame(5), frame(300)
+        self.assertIn("CTF <2m", busy)
+        self.assertRegex(busy, r"BRN \d+\.\d+\$/min")
+        self.assertNotIn("CTF <", idle)
+        self.assertNotRegex(idle, r"BRN \d+\.\d+\$/min")
+        self.assertIn("RTE: 10.00 %/min", idle)  # the row keeps the last rate
+        # A working subagent brings new costs, but no context reading.
+        agent = frame(300, cost={"total_cost_usd": 200.0}, context_window={})
+        self.assertNotIn("CTF <", agent)
+        self.assertRegex(agent, r"BRN \d+\.\d+\$/min")
+
+    def test_estimate_tag_dims_with_a_stale_session(self):
+        data = dict(_full_data(), _source="desktop", _mtime=time.time(), _session_cost={"agents_missing": 1})
+        with patch.object(monitor, "cached_cross_session_costs", return_value=(1.0, 1.0)), \
+             patch.dict(monitor._cost_cache, {"est": True}):
+            lines = [ln for ln in render_frame(data, [], 100, 60, stale=True) if "est." in ln]
+        tags = [ln.split("est.")[0].rsplit("\033[", 1)[1] for ln in lines]
+        self.assertEqual(len(tags), 3)
+        self.assertEqual({"\033[" + t for t in tags}, {monitor.C_DIM})
 
 
 # ---------------------------------------------------------------------------
@@ -5879,7 +5912,7 @@ class TestDesktopSessions(unittest.TestCase):
         self.assertAlmostEqual(hist[-1]["cost"]["total_cost_usd"], listed + 3.0)
         self.assertLess(hist[-1]["cost"]["total_cost_usd"] - hist[0]["cost"]["total_cost_usd"], listed)
         modal = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(data, hist, 100, 90)))
-        self.assertIn("known only from Claude Code's session total", modal)
+        self.assertIn("incl. ~3.00 $ not in transcripts", modal)
         # A repeat of the same total changes nothing; a later request comes on top.
         self._write("desk-1", [self._cost_state(listed + 3.0),
                                _desk_assistant("m3", "2026-11-13T20:10:00.000Z", output_tokens=100_000)], mode="a")
@@ -5946,7 +5979,7 @@ class TestDesktopSessions(unittest.TestCase):
             plain = _ANSI_RE.sub("", "\n".join(render_frame(data, hist, 100, 60)))
         self.assertIn("est., 2 agent runs missing", plain)
         modal = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(data, hist, 100, 90)))
-        self.assertIn("Not counted: 2 agent runs without a transcript", modal)
+        self.assertIn("Not counted: 2 agent runs", modal)
         # Claude Code's own total covers them.
         self._write("desk-1", [self._cost_state(9.0)], mode="a")
         data, _ = transcripts.load_desktop_state("desk-1", str(p))

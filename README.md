@@ -153,7 +153,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 | **7DL** | 7-day rate limit usage + reset countdown (`→ 6d 12h`) | 0-100% | statusline + dashboard |
 | **BRN** | Cost burn rate | 0-10.0 $/min (env: `CC_MON_BRN_MAX`) | statusline + dashboard |
 | **CTR** | Context consumption rate | 0-10.0 %/min (env: `CC_MON_CTR_MAX`) | dashboard |
-| **CTF** | Context-full warning: minutes until the context fills at the current CTR, shown under 30 min (`CTF <25m`) | — | dashboard |
+| **CTF** | Context-full warning: minutes until the context fills at the current CTR, shown under 30 min (`CTF <25m`) while the context grows; it ends 2 minutes after the last request | — | dashboard |
 | **CST** | Session cost | 0-$1000 (env: `CC_MON_CST_MAX`) | statusline + dashboard |
 | **TDY** | Today's cost (all sessions) | — | dashboard |
 | **WEK** | Rolling 7-day cost (all sessions) | — | dashboard |

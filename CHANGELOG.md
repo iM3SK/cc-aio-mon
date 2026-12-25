@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.21.4 — 2026-12-25
+
+**Bug fixes:**
+- **CTF and BRN warnings end 2 minutes after the last request.** They kept
+  blinking in an idle session, where neither the context nor the cost grows.
+- **CTF rounds up.** 7.5 minutes left showed as `CTF <7m`.
+- **Two lines of the cost breakdown fit a 40-column terminal.**
+- **The `est.` tags dim with an inactive session** like the rest of the screen.
+
+**Tests:** 1131 passing (+2).
+
 ## v1.21.3 — 2026-12-25
 
 **Desktop app sessions:**

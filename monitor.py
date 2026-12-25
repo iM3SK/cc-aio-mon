@@ -548,6 +548,18 @@ CST_MAX = max(0.001, _env_float("CC_MON_CST_MAX", 1000.0)) # $ ceiling
 # ---------------------------------------------------------------------------
 # Smart warnings
 # ---------------------------------------------------------------------------
+RATE_IDLE_SEC = 120  # without a newer reading, a rate describes the past
+
+
+def _rate_is_current(hist, group, field, now=None):
+    """True while the last `group.field` reading in `hist` is recent. BRN and CTR
+    keep the rate of the last activity; a warning must not outlive it."""
+    now = time.time() if now is None else now
+    return any(now - _num(e.get("t"), 0) <= RATE_IDLE_SEC
+               and nonnegative_number(as_dict(e.get(group)).get(field)) is not None
+               for e in reversed(hist) if isinstance(e, dict))
+
+
 def collect_warnings(data, cpm, xpm):
     """Returns list of warning label strings for active conditions."""
     warnings = []
@@ -557,7 +569,7 @@ def collect_warnings(data, cpm, xpm):
         if ctx_pct < 100:
             eta_mins = (100 - ctx_pct) / xpm
             if eta_mins < 30:
-                warnings.append(f"CTF <{max(1, int(eta_mins))}m")
+                warnings.append(f"CTF <{max(1, math.ceil(eta_mins))}m")
     # BRN
     if cpm and cpm > WARN_BRN:
         warnings.append(f"BRN {cpm:.4f}$/min")
@@ -1323,7 +1335,10 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     buf.append(sep(SW))
 
     # ── Smart warnings (suppressed when stale, blink 500ms) ──
-    _warns = [] if stale else collect_warnings(data, cpm, xpm)
+    _warns = [] if stale else collect_warnings(
+        data,
+        cpm if _rate_is_current(hist, "cost", "total_cost_usd") else None,
+        xpm if _rate_is_current(hist, "context_window", "used_percentage") else None)
     if _warns:
         wc = f"{C_YEL}{B}" if _rls_blink() else C_MUT
         warn_parts = [f"{wc}{w}{R}" for w in _warns]
@@ -1344,7 +1359,7 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
         apr_pct = min(100.0, round(api_dur / dur * 100, 1))
         buf.append(f"{c(C_LABEL)}{B}APR{R} {mkbar(apr_pct, c(C_INFO))}")
         buf.append(f"    {c(C_MUT)}DUR:{R} {c(C_WHT)}{f_dur(dur)}{R} {c(C_MUT)}API:{R} {c(C_WHT)}{f_dur(api_dur)}{R}"
-                   + (f" {C_MUT}est.{R}" if is_desktop else ""))
+                   + (f" {c(C_MUT)}est.{R}" if is_desktop else ""))
     else:
         buf.append(f"{c(C_LABEL)}{B}APR{R} {mkbar(0, C_DIM)}")
     buf.append(sep(SW))
@@ -1461,19 +1476,19 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     cst_pct = min(100, usd / CST_MAX * 100) if usd > 0 else 0
     buf.append(f"{c(C_LABEL)}{B}CST{R} {mkbar(cst_pct, c(C_MONEY))}")
     reported_cost = f_cost_value(as_dict(data.get("cost")).get("total_cost_usd"))
-    est_tag = f" {C_MUT}est.{R}" if is_desktop else ""
+    est_tag = f" {c(C_MUT)}est.{R}" if is_desktop else ""
     sess_cost = as_dict(data.get("_session_cost"))
     if sess_cost.get("agents_missing"):
-        est_tag = f" {C_YEL}est., {_agent_runs(sess_cost['agents_missing'])} missing{R}"
+        est_tag = f" {c(C_YEL)}est., {_agent_runs(sess_cost['agents_missing'])} missing{R}"
     if sess_cost.get("unpriced"):
-        est_tag = f" {C_YEL}est., model price unknown{R}"
+        est_tag = f" {c(C_YEL)}est., model price unknown{R}"
     buf.append(f"    {c(C_MUT)}CST:{R} {c(C_MONEY)}{reported_cost}{R}{est_tag}")
     # ── Cross-session cost (TDY / WEK) ─────────────────────
     tdy, wek = cached_cross_session_costs()
     tdy_s = f_cost(tdy) if tdy > 0 else "--"
     wek_s = f_cost(wek) if wek > 0 else "--"
     buf.append(f"    {c(C_MUT)}TDY:{R} {c(C_MONEY)}{tdy_s}{R} {c(C_MUT)}WEK:{R} {c(C_MONEY)}{wek_s}{R}"
-               + (f" {C_MUT}est.{R}" if wek > 0 and _cost_cache["est"] else ""))
+               + (f" {c(C_MUT)}est.{R}" if wek > 0 and _cost_cache["est"] else ""))
     buf.append(sep(SW))
     buf.append(f"{c(C_MUT)}NOW:{R} {c(C_WHT)}{now}{R} {c(C_MUT)}UPD:{R} {c(C_WHT)}{age_s}{R}")
     if added or removed:
@@ -1833,10 +1848,9 @@ def render_cost_breakdown(data, hist, cols, rows):
         if sess.get("cost_subagents"):
             buf.append(f"{C_MUT}incl. subagents ~{f_cost_value(sess['cost_subagents'])}{R}")
         if sess.get("cost_unlisted"):
-            buf.append(f"{C_MUT}incl. ~{f_cost_value(sess['cost_unlisted'])} known only from "
-                       f"Claude Code's session total{R}")
+            buf.append(f"{C_MUT}incl. ~{f_cost_value(sess['cost_unlisted'])} not in transcripts{R}")
         if sess.get("agents_missing"):
-            buf.append(f"{C_YEL}Not counted: {_agent_runs(sess['agents_missing'])} without a transcript{R}")
+            buf.append(f"{C_YEL}Not counted: {_agent_runs(sess['agents_missing'])}{R}")
         if sess.get("subagents_skipped"):
             buf.append(f"{C_YEL}Not counted: {sess['subagents_skipped']} subagent transcript(s){R}")
         if sess.get("unpriced"):
