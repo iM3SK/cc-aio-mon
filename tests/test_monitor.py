@@ -798,6 +798,9 @@ class TestCachedCrossSessionCosts(unittest.TestCase):
         import tempfile, pathlib, monitor
         self.tmpdir = tempfile.mkdtemp()
         self._orig = monitor.DATA_DIR
+        t = monitor._cost_scan_thread
+        if t is not None:
+            t.join(timeout=10.0)  # a worker left by an earlier test would write into our cache
         self._orig_cache = _cost_cache.copy()
         monitor.DATA_DIR = pathlib.Path(self.tmpdir)
         _cost_cache.update({"t": 0, "today": 0.0, "week": 0.0})
@@ -2603,6 +2606,25 @@ class TestRenderUpdateModal(unittest.TestCase):
         buf = render_update_modal(80, 24)
         plain = _ANSI_RE.sub("", "\n".join(buf))
         self.assertIn("Unknown error", plain)
+
+    def test_result_colors(self):
+        # A running update is not an error: only failed and blocked ones are red.
+        import monitor
+        monitor._rls_cache.update({"t": time.monotonic(), "status": "update", "remote_ver": "9.9.9"})
+        cases = (
+            (monitor._UPDATE_RUNNING, monitor.C_MUT),
+            ("Update complete. Restart monitor to apply.", monitor.C_GRN),
+            ("Update failed: x.", monitor.C_RED),
+            ("Update blocked: x", monitor.C_RED),
+        )
+        with patch("monitor._get_new_commits", return_value=[]), \
+                patch("monitor._update_checks", return_value=[]), \
+                patch("monitor._get_remote_changelog_preview", return_value=[]):
+            for text, color in cases:
+                with self.subTest(text=text):
+                    monitor._set_update_result(text)
+                    line = next(ln for ln in render_update_modal(80, 40) if text in ln)
+                    self.assertTrue(line.startswith(color), repr(line))
 
 
 import pathlib

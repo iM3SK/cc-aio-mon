@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.21.5 — 2026-12-25
+
+**Bug fixes:**
+- **A running update no longer looks like an error.** The update manager showed
+  `Updating...` in red; it is now muted with a spinner, like the release check.
+
+**Tests:** 1133 passing (+1). `test_ttl_expired_kicks_async_refresh` no longer
+fails at random when a cost scan from an earlier test is still running.
+
 ## v1.21.4 — 2026-12-25
 
 **Bug fixes:**

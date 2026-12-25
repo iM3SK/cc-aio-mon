@@ -1,4 +1,4 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.21.4
+# FILE-IPC CONTRACT: cc-aio-mon v1.21.5
 
 **Status**: Active  
 **Version**: 1.20.2 (`SCHEMA_VERSION` = 1)\
@@ -923,6 +923,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.21.4\
+**Document Version**: 1.21.5\
 **Last Verified**: 2026-12-25  
 **Status**: Production
