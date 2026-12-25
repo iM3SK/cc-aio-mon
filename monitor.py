@@ -2384,6 +2384,9 @@ def _invalidate_update_modal_cache():
         _update_modal_cache["checks"] = []
 
 
+_UPDATE_RUNNING = "Updating..."
+
+
 def _set_update_result(value):
     global _update_result
     with _update_lock:
@@ -2421,7 +2424,7 @@ def _apply_update_worker():
 def _apply_update_action():
     """Spawn background thread for update. Non-blocking."""
     global _update_thread
-    _set_update_result("Updating...")
+    _set_update_result(_UPDATE_RUNNING)
     _update_thread = threading.Thread(
         target=_apply_update_worker, name="update-apply", daemon=True
     )
@@ -2493,7 +2496,9 @@ def render_update_modal(cols, rows):
         ur = _get_update_result()
         if ur:
             buf.append("")
-            if "complete" in ur:
+            if ur == _UPDATE_RUNNING:
+                buf.append(f"{C_MUT}{spin_rls()} {ur}{R}")
+            elif "complete" in ur:
                 buf.append(f"{C_GRN}{B}{ur}{R}")
             else:
                 buf.append(f"{C_RED}{B}{ur}{R}")
