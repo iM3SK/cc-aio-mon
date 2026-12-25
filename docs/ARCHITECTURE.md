@@ -1,6 +1,6 @@
 # CC AIO MON — Architecture Overview
 
-> v1.21.5 · Target reader: new contributor who just cloned the repo.
+> v1.22.0 · Target reader: new contributor who just cloned the repo.
 > Goal: understand "where is what and how do things relate" in ~10 minutes.
 > For the full feature reference see [README.md](../README.md).
 > For the IPC field schema see [FILE-IPC-CONTRACT.md](FILE-IPC-CONTRACT.md).
@@ -66,12 +66,12 @@ lets both processes operate independently without sockets or shared memory.
 ## 3. Six Modules
 
 **statusline.py** — Entry point 1. Reads Claude Code's statusline JSON from
-stdin, renders the single-line ANSI status bar (PRJ when enabled, Model, EFF, CTX, CCH, 5HL, FBL, 7DL, CST,
+stdin, renders the single-line ANSI status bar (PRJ when enabled, Model, EFF, CTX, CCH, 5HL, FBL, 7DL, SPL, CST,
 BRN segments), and writes the IPC snapshot + history via `write_shared_state()`.
 Segment builders (`seg_project`, `seg_model`, `seg_effort`, `seg_ctx`, `seg_cache`, `seg_5hl`, `seg_fable`,
-`seg_7dl`, `seg_cost`, `seg_brn`) each return `(text, visible_length)`;
+`seg_7dl`, `seg_spend`, `seg_cost`, `seg_brn`) each return `(text, visible_length)`;
 `build_line()` drops them by a drop rank when the terminal is too narrow (right
-to left, except that FBL goes before 7DL, CCH goes after BRN and CST, before FBL, EFF goes after CST, before PRJ, and PRJ goes after EFF, before CCH). A second entry point,
+to left, except that FBL goes before 7DL, SPL goes after 7DL, CCH goes after BRN and CST, before FBL, EFF goes after CST, before PRJ, and PRJ goes after EFF, before CCH). A second entry point,
 `statusline.py --refresh-fable` (`run_fable_refresh`), is the detached helper
 that refreshes Claude Code's usage cache; the statusline starts it for FBL
 (`_maybe_refresh_fable`), the monitor for desktop app sessions
@@ -106,10 +106,11 @@ cannot be silently routed through an injected proxy.
 
 **update.py** — Entry point 3 (CLI self-updater). Without `--apply` it leaves
 the working tree and `main` alone but runs `git fetch origin main` (updates
-`origin/main` and `FETCH_HEAD`); add `--apply` to run `git pull --ff-only`. Guards: clean working tree, on `main`
-branch, no divergence. Creates a `pre-update-YYYYMMDD-HHMMSS` rollback tag
-before each pull. Runs `shared.check_syntax_after_pull()` on all six modules
-after the pull; missing, unreadable or invalid files fail verification. Both
+`origin/main` and `FETCH_HEAD`). The fetched commit is resolved once: its version, commits and CHANGELOG
+are shown and `--apply` runs `git merge --ff-only <commit>` with exactly that commit. Guards: pinned origin, clean working
+tree, on `main` branch, no divergence, no lower version. Creates a `pre-update-YYYYMMDD-HHMMSS` rollback tag
+before each update. Runs `shared.check_syntax_after_pull()` on all six modules
+afterwards; missing, unreadable or invalid files fail verification. Both
 paths record the original commit for manual recovery and reject failed Git
 safety checks. In-app update
 (`monitor.py` key `u` / `a`) uses the same shared logic (`_apply_update_worker`
@@ -117,13 +118,13 @@ daemon thread).
 
 **shared.py** — The shared kernel. Single source of truth for: `VERSION`,
 `SCHEMA_VERSION`, `PY_FILES`, `DATA_DIR`, the Nord ANSI palette with its role
-aliases and status colors (`level_color()`, `brn_color()`), `WARN_PCT` /
+aliases, light variant (`CC_AIO_MON_THEME`) and status colors (`level_color()`, `brn_color()`), `WARN_PCT` /
 `CRIT_PCT` / `WARN_BRN` thresholds, `calc_rates()` (BRN/CTR computation from JSONL history),
-`load_history()`, `safe_read()`, `is_safe_dir()`, `ensure_data_dir()`,
-`run_git()` (minimal env whitelist), `acquire_singleton_lock()`,
+`load_history()`, `account_rate_limits()`, `purge_data_dir()`, `safe_read()`, `is_safe_dir()`, `is_own_dir()`,
+`ensure_data_dir()`, `run_git()` (minimal env whitelist, bounded time), `acquire_singleton_lock()`,
 `rotate_crash_log()`, `check_syntax_after_pull()`, `parse_ahead_behind()`, and
 the self-update git queries (`git_*`: branch, tracked changes, ahead/behind,
-remote version, new commits, CHANGELOG entry, HEAD, fast-forward pull).
+remote commit and version, new commits, CHANGELOG entry, HEAD, fast-forward).
 Imported by all five other modules; never run directly.
 
 ---
@@ -169,7 +170,7 @@ flowchart LR
 
     CC -- "stdin JSON" --> SL
     SL -- "stdout" --> TERM1
-    SL -- "atomic write\n(NamedTemporaryFile\n+ os.replace)" --> TMP
+    SL -- "atomic write\n(NamedTemporaryFile\n+ Path.replace)" --> TMP
     TMP -- "poll 500 ms" --> MON
     MON -- "render_frame()" --> TERM2
 ```
@@ -179,10 +180,9 @@ Claude Code payload plus `_schema_version` (= `shared.SCHEMA_VERSION`, currently
 `1`) into both the snapshot JSON and each JSONL history line; only the history
 line also gets a Unix timestamp `t`. Fields are read via `dict.get()`, and `monitor.load_state()` refuses a
 snapshot whose `_schema_version` is newer than its own `SCHEMA_VERSION`.
-The canonical field list lives in `shared.py` constants and the v1.12.0
-CHANGELOG entry.
+The canonical field list is in [FILE-IPC-CONTRACT.md](FILE-IPC-CONTRACT.md#json-schema).
 
-`$TMPDIR` resolves to `/tmp` on macOS/Linux and `%TEMP%` on Windows
+`$TMPDIR` resolves to `/tmp` on Linux, `/var/folders/…/T` on macOS and `%TEMP%` on Windows
 (`pathlib.Path(tempfile.gettempdir()) / "claude-aio-monitor"`, defined as
 `shared.DATA_DIR`).
 
@@ -198,8 +198,8 @@ three run on a recurring cadence while the dashboard renders (`pulse-worker`,
 | Thread | Spawned by | Purpose |
 |---|---|---|
 | `pulse-worker` | `pulse.start_pulse_worker()` | Fetch Anthropic status + ping API every 30 s |
-| `rls-check` (anonymous) | `_rls_maybe_check()` | Check GitHub for new release once per hour |
-| `update-apply` | `_apply_update_action()` | Run `git pull --ff-only` when user presses `a` |
+| `rls-check` (anonymous) | `_rls_maybe_check()` | Check GitHub for new release once per hour, and when the update manager opens with a result older than a minute |
+| `update-apply` | `_apply_update_action()` | Fast-forward to the commit shown when user presses `a` |
 | `update-checks` | `_cached_update_checks()` | Run the update modal's git checks (branch, clean tree, ahead/behind) off the render thread |
 | `stats-scan` | `_stats_refresh_async()` | Scan `~/.claude/projects` transcripts off-thread, including the first open and period changes; show loading/errors and retain prior results on refresh failure |
 | `subagents-scan` | `_subagents_refresh_async()` | Scan the watched session's `subagents/` dir for the agents fan-out modal |
@@ -216,8 +216,8 @@ thread.
 - `_rls_lock` (`threading.Lock`) — worker-spawn coordination; ensures only one
   release-check thread runs at a time (acquired non-blocking in
   `_rls_maybe_check`, released in `_rls_check_worker`).
-- `_rls_data_lock` (`threading.Lock`) — coherence for the three-field
-  `_rls_cache` dict (`t`, `status`, `remote_ver`) accessed by both the
+- `_rls_data_lock` (`threading.Lock`) — coherence for the
+  `_rls_cache` dict (`t`, `status`, `remote_ver`, `commit`) accessed by both the
   daemon writer and the main render thread.
 - `_update_lock` (`threading.Lock`) — protects `_update_result` (the shared
   state between `_apply_update_worker` and `render_update_modal`).
@@ -248,7 +248,7 @@ thread.
   `pulse.jsonl` during startup cleanup and runtime rotation.
 
 The main loop never blocks on network I/O. Every outbound call (status page,
-API ping, git fetch, git pull) is confined to a daemon thread, so the 50 ms
+API ping, git fetch) is confined to a daemon thread, so the 50 ms
 keyboard tick is never delayed by a slow network.
 
 ---
@@ -271,7 +271,8 @@ in `requirements.txt` (there is none).
 
 `shared.run_git()` uses a minimal env whitelist (`_GIT_ENV_WHITELIST`) to strip
 injected `GIT_SSH_COMMAND`, `LD_PRELOAD`, and proxy vars before any subprocess
-invocation. `pulse.py` stores a no-proxy opener in module-local `_OPENER`
+invocation; the SSH agent variables stay. A call ends within its timeout even
+when a child of git hangs on the network. `pulse.py` stores a no-proxy opener in module-local `_OPENER`
 (built via `urllib.request.build_opener(urllib.request.ProxyHandler({}))`);
 all outbound fetch calls go through `_OPENER` for the same reason.
 
@@ -312,6 +313,9 @@ because Claude Code's subprocess context pipes all standard fds. On Unix, opens
 on Windows, calls `SetConsoleMode` with the `ENABLE_VIRTUAL_TERMINAL_PROCESSING`
 flag. On Unix, no action needed.
 
+**Suspend** (`monitor._suspend`): on Unix, `Ctrl+Z` leaves the alternate screen and
+restores the terminal before the process stops; `fg` sets both up again.
+
 **Keyboard input** (`monitor.poll_key`): on Windows, uses `msvcrt.kbhit` +
 `msvcrt.getch`. On Unix, puts the terminal in cbreak mode via `termios` +
 `tty.setcbreak`, reads the waiting bytes with `os.read` into the module's own
@@ -324,6 +328,8 @@ its buffer would hide the rest of an escape sequence from `select`.
 **Reparse-point / junction rejection** (`shared.is_safe_dir`): on Windows,
 checks `st.st_file_attributes & 0x400` (`FILE_ATTRIBUTE_REPARSE_POINT`).
 On Unix, `lstat` + `S_ISDIR` is sufficient because symlinks are not directories.
+`shared.is_own_dir` adds the owner: on Unix the data directory must belong to the
+current user, for reading too.
 
 CI tests run on Ubuntu (Python 3.8, 3.10, 3.11, 3.12, 3.13, 3.14), Windows (Python 3.12),
 and macOS (Python 3.12), as shown by the `Tests` badge in the README.
@@ -338,12 +344,12 @@ Three reliability features landed together in v1.12.0 (2026-05-22):
 after the `--list` early-return. A second interactive instance exits immediately
 with a human-readable error pointing to the lock file. The lock file contains
 the holder's PID for diagnosis. `--list` mode is intentionally exempt because
-it is a one-shot non-interactive run; it still applies the retention purge of
-`list_sessions()` (expired snapshots, histories and orphan temp files).
+it is a one-shot non-interactive run; it still applies the retention purge
+`shared.purge_data_dir()` (expired snapshots, histories, orphan lock and temp files).
 
 **Lock-dir failure:** both entry points stop if the data directory cannot be
 verified or the singleton lock cannot be acquired. The CLI updater closes its
-lock handle in `finally`, including when pull or post-pull verification fails.
+lock handle in `finally`, including when the update or its verification fails.
 
 **Crash-log rotation.** `_install_crash_logger()` calls
 `shared.rotate_crash_log(log_path, always=True)` before each crash write.
@@ -358,7 +364,7 @@ snapshot and JSONL entry by `statusline.write_shared_state()`. `monitor.load_sta
 gates on it: a snapshot tagged with a version *newer* than the running build is
 treated as unreadable (degrades to `None`) instead of risking a misread of an
 incompatible shape. Missing or older tags default to `0` and stay readable, so
-pre-versioning snapshots left on disk after a `git pull` are tolerated. Bump the
+pre-versioning snapshots left on disk after an update are tolerated. Bump the
 constant when the JSON shape changes incompatibly.
 
 Two duplicate code paths were also consolidated: `shared.check_syntax_after_pull()`
@@ -389,5 +395,5 @@ exits, the monitor turns a failure into a warning or an empty result.
 | Change the Fable weekly pool (FBL) | Reader + display rule: `shared.read_fable_weekly()` / `fable_display_state()`; statusline segment `seg_fable()` and refresher `_maybe_refresh_fable()` / `run_fable_refresh()`; dashboard row + legend come from `monitor._RL_ROWS`. See FILE-IPC-CONTRACT "Fable weekly pool" |
 | Change the project segment (PRJ) | Config + resolution: `shared.projects_config_path()` / `load_projects_config()` / `resolve_project()`; render: `statusline.project_for()` + `seg_project()`. Statusline only; user guide [PROJECT-SEGMENT.md](PROJECT-SEGMENT.md) |
 | Change the effort segment (EFF) | Reader: `shared.effort_level()` (stdin `effort.level`, sanitized, cut to `EFFORT_LEVEL_MAX`), shared with the dashboard settings line (`monitor._session_settings()`); render: `statusline.seg_effort()` |
-| Change the prompt-cache countdown (CCH) | `statusline.seg_cache()` — reads the stdin `prompt_cache` object; thresholds `_CACHE_SHOW_S` (hide above 50 min) and `_CACHE_WARN_FRAC` (yellow below 20 % of the TTL). Statusline only; the dashboard does not read it |
-| Change how 5HL/7DL rate limits are sourced | `monitor.cached_freshest_rate_limits()` — account-wide read from the freshest snapshot across all sessions (per-account limits, idle snapshots freeze); injected via `render_frame(..., rate_limits=...)`. See FILE-IPC-CONTRACT "Rate Limits — account-wide read semantics" |
+| Change the prompt-cache countdown (CCH) | `statusline.seg_cache()` — reads the stdin `prompt_cache` object; thresholds `_CACHE_SHOW_S` (hide above 50 min) and `_CACHE_WARN_FRAC` (yellow below 20 % of the TTL). The countdown is statusline only; the dashboard reads `ttl` (price of the last request's cache writes) and `misses` / `last_miss_cause` (`MISS:`) |
+| Change how 5HL/7DL rate limits are sourced | `monitor.cached_freshest_rate_limits()` — caches `shared.account_rate_limits()`, the newest numbers of all sessions, window by window; injected via `render_frame(..., rate_limits=...)`. See FILE-IPC-CONTRACT "Rate Limits — account-wide read semantics" |

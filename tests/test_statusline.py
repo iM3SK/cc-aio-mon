@@ -12,6 +12,8 @@ import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+import tests  # noqa: F401  (private temp folder: before the modules under test)
+
 import json
 import os
 import pathlib
@@ -1151,13 +1153,12 @@ class TestBuildLineFable(unittest.TestCase):
         with patch("statusline.time.time", return_value=_NOW):
             self.assertEqual(build_line(_full_data(), 300, fable=None), build_line(_full_data(), 300))
 
-    def test_rl_age_dims_5hl_only(self):
-        # rl_age reaches 5HL; 7DL keeps its color (only 5HL and FBL follow the rule).
+    def test_rl_age_dims_both_account_limits(self):
         with patch("statusline.time.time", return_value=_NOW):
             line = build_line(_full_data(), 300, rl_age=STALE_DIM_SEC + 1)
         plain = _ANSI_RE.sub("", line)
         self.assertRegex(plain, r"5HL ~\d+%")
-        self.assertNotRegex(plain, r"7DL ~")
+        self.assertRegex(plain, r"7DL ~\d+%")
 
     def test_7dl_survives_narrowing_before_fable(self):
         full = self._plain(300, _fbl())
@@ -1207,7 +1208,8 @@ class TestBuildLineFable(unittest.TestCase):
         self.assertIn("5HL 6%", plain)
         self.assertIn("FBL 27%", plain)
         self.assertIn("7DL 22%", plain)
-        write.assert_called_once_with(payload)
+        write.assert_called_once()
+        self.assertEqual(write.call_args[0][0], payload)
 
 
 class TestMaybeRefreshFable(unittest.TestCase):
@@ -1345,7 +1347,7 @@ class TestRunFableRefresh(unittest.TestCase):
         with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc), \
-             patch("statusline._kill_tree") as kt:
+             patch("statusline.kill_process_tree") as kt:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "error")
         kt.assert_called_once_with(proc)
         self.assertEqual(proc.communicate.call_count, 2)
@@ -1385,7 +1387,7 @@ class TestRunFableRefresh(unittest.TestCase):
         with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc), \
-             patch("statusline._kill_tree") as kt:
+             patch("statusline.kill_process_tree") as kt:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "timeout")
         kt.assert_called_once_with(proc)
 
@@ -1573,24 +1575,13 @@ class TestBuildLineCache(unittest.TestCase):
              patch("statusline.time.time", return_value=_NOW):
             statusline.main()
         self.assertIn("CCH cold 82.0k", _ANSI_RE.sub("", output.getvalue()))
-        write.assert_called_once_with(payload)
+        write.assert_called_once()
+        self.assertEqual(write.call_args[0][0], payload)
 
 
 class TestFableRefresherResolvesToolsByAbsolutePath(unittest.TestCase):
-    """The refresher runs with cwd=DATA_DIR; neither `claude` nor `taskkill`
-    may be looked up in that directory."""
-
-    def test_kill_tree_uses_absolute_taskkill_on_windows(self):
-        import statusline
-        proc = MagicMock(pid=4242)
-        with patch.object(statusline, "_IS_WIN", True), \
-             patch("statusline.subprocess.run") as run, \
-             patch.dict("os.environ", {"SystemRoot": r"C:\Windows"}):
-            statusline._kill_tree(proc)
-        # os.path.join uses "/" when the test runs on Linux/macOS.
-        argv0 = run.call_args[0][0][0].replace("/", "\\")
-        self.assertTrue(argv0.lower().endswith(r"system32\taskkill.exe"), argv0)
-        self.assertTrue(argv0.lower().startswith(r"c:\windows"), argv0)
+    """The refresher runs with cwd=DATA_DIR; `claude` may not be
+    looked up in that directory."""
 
     def test_refresher_uses_which_abs_for_claude(self):
         import statusline
@@ -1772,7 +1763,166 @@ class TestBuildLineEffort(unittest.TestCase):
              patch("statusline._maybe_refresh_fable"):
             statusline.main()
         self.assertIn("Opus 5.5 │ EFF max", _ANSI_RE.sub("", output.getvalue()))
-        write.assert_called_once_with(payload)
+        write.assert_called_once()
+        self.assertEqual(write.call_args[0][0], payload)
+
+
+class TestSegSpend(unittest.TestCase):
+
+    @staticmethod
+    def _data(**limit):
+        return _full_data(rate_limits={"five_hour": {"used_percentage": 1}, "seven_day": {"used_percentage": 2},
+                                       "spend_limit": limit})
+
+    def _text(self, seg):
+        text, width = seg
+        self.assertEqual(_vlen(text), width)
+        return _ANSI_RE.sub("", text)
+
+    def test_only_with_a_limit(self):
+        self.assertIsNone(statusline.seg_spend(_full_data()))
+        self.assertIsNone(statusline.seg_spend(self._data(limit_usd=5)))
+        self.assertIsNone(statusline.seg_spend({"rate_limits": None}))
+
+    def test_percentage_and_reset(self):
+        seg = statusline.seg_spend(self._data(used_percentage=81.4, resets_at=time.time() + 3630))
+        self.assertRegex(self._text(seg), r"^SPL 81% → 1h ?0?0?m?$")
+        self.assertIn(C_RED, seg[0])
+        self.assertEqual(self._text(statusline.seg_spend(self._data(used_percentage=81, resets_at=1))), "SPL 0%")
+
+    def test_old_value_is_marked(self):
+        seg = statusline.seg_spend(self._data(used_percentage=81), STALE_DIM_SEC + 1)
+        self.assertEqual(self._text(seg), "SPL ~81%")
+        self.assertNotIn(C_RED, seg[0])
+
+    def test_goes_after_7dl_and_before_5hl(self):
+        data = self._data(used_percentage=3)
+        seen = []
+        for cols in range(200, 0, -1):
+            line = _ANSI_RE.sub("", build_line(data, cols))
+            codes = tuple(c for c in ("5HL", "7DL", "SPL") if c in line)
+            if not seen or seen[-1] != codes:
+                seen.append(codes)
+        self.assertEqual(seen, [("5HL", "7DL", "SPL"), ("5HL", "SPL"), ("5HL",), ()])
+
+
+class TestMainPipeline(unittest.TestCase):
+    """What main() feeds into the line and the data folder."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.dir = pathlib.Path(td.name) / "data"
+        shared._limits_memo.clear()
+        self.addCleanup(shared._limits_memo.clear)
+        self.now = time.time()
+        for target, value in (("DATA_DIR", self.dir), ("ensure_utf8_stdout", lambda: None),
+                              ("read_fable_weekly", MagicMock(return_value=None)),
+                              ("_maybe_refresh_fable", MagicMock()),
+                              ("_get_terminal_width", MagicMock(return_value=200))):
+            p = patch.object(statusline, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_boms_before_the_json_are_accepted(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                self.assertIn("CTX", self.run_main(prefix=b"\xef\xbb\xbf" * count,
+                                                   context_window={"used_percentage": 42}))
+
+    def run_main(self, prefix=b"", **payload):
+        import io
+        from types import SimpleNamespace
+        out = io.StringIO()
+        raw = prefix + json.dumps({"session_id": "s1", **payload}).encode("utf-8")
+        with patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw))), \
+             patch.object(sys, "stdout", out), patch.object(sys, "argv", ["statusline.py"]):
+            statusline.main()
+        return out.getvalue()
+
+    def history(self, sid, *rows):
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / f"{sid}.jsonl").write_text(
+            "".join(json.dumps({"_schema_version": shared.SCHEMA_VERSION, **r}) + "\n" for r in rows),
+            encoding="utf-8")
+
+    def snapshot(self):
+        return json.loads((self.dir / "s1.json").read_text(encoding="utf-8"))
+
+    @staticmethod
+    def rl(pct):
+        return {"five_hour": {"used_percentage": pct}}
+
+    def test_line_leaves_claude_codes_margin_free(self):
+        statusline._get_terminal_width.return_value = 60
+        with patch.object(statusline, "build_line", return_value="") as build:
+            self.run_main()
+        self.assertEqual(build.call_args[0][1], 56)
+        statusline._get_terminal_width.return_value = 2
+        with patch.object(statusline, "build_line", return_value="") as build:
+            self.run_main()
+        self.assertEqual(build.call_args[0][1], 1)
+
+    def test_burn_rate_comes_from_this_session(self):
+        rows = [{"t": self.now - 60, "cost": {"total_cost_usd": 1.0}},
+                {"t": self.now, "cost": {"total_cost_usd": 3.0}}]
+        self.history("other", *rows)
+        self.assertNotIn("BRN", self.run_main())
+        self.history("s1", *rows)
+        self.assertRegex(_ANSI_RE.sub("", self.run_main()), r"BRN 2\.0")
+
+    def test_missing_limits_fall_back_with_their_age(self):
+        self.history("s1", {"t": self.now - 60, "rate_limits": self.rl(33)})
+        line = self.run_main()
+        self.assertIn("5HL 33%", _ANSI_RE.sub("", line))
+        self.assertNotIn("rate_limits", self.snapshot())
+        self.history("s1", {"t": self.now - STALE_DIM_SEC - 60, "rate_limits": self.rl(33)})
+        self.assertIn("5HL ~33%", _ANSI_RE.sub("", self.run_main()))
+
+    def test_newer_numbers_of_another_session_win_over_a_redraw(self):
+        self.run_main(rate_limits=self.rl(10))
+        seen = self.snapshot()["_limits_seen"]["five_hour"]
+        self.assertAlmostEqual(seen["at"], time.time(), delta=5)
+        # The same numbers an hour later are the old ones.
+        snap = self.snapshot()
+        snap["_limits_seen"]["five_hour"]["at"] -= 3600
+        (self.dir / "s1.json").write_text(json.dumps(snap), encoding="utf-8")
+        (self.dir / "s2.json").write_text(json.dumps(
+            {"rate_limits": self.rl(70), "_limits_seen": {"five_hour": {"at": time.time() - 60}}}),
+            encoding="utf-8")
+        self.assertIn("5HL 70%", _ANSI_RE.sub("", self.run_main(rate_limits=self.rl(10))))
+        after = self.snapshot()
+        self.assertEqual(after["rate_limits"], self.rl(10))
+        self.assertAlmostEqual(after["_limits_seen"]["five_hour"]["at"], seen["at"] - 3600, delta=1)
+        self.assertIn("5HL 11%", _ANSI_RE.sub("", self.run_main(rate_limits=self.rl(11))))
+
+    def test_stamp_stays_out_of_the_history(self):
+        self.run_main(rate_limits=self.rl(10))
+        self.assertNotIn("_limits_seen", (self.dir / "s1.jsonl").read_text(encoding="utf-8"))
+
+    def test_long_history_is_trimmed_on_append(self):
+        self.history("s1", *[{"t": self.now - 9000 + i, "pad": "x" * 200} for i in range(3000)])
+        before = (self.dir / "s1.jsonl").stat().st_size
+        with patch.object(statusline, "MAX_FILE_SIZE", before - 1):
+            self.run_main()
+        text = (self.dir / "s1.jsonl").read_text(encoding="utf-8")
+        self.assertLess(len(text), before // 2)
+        self.assertIn('"session_id": "s1"', text.splitlines()[-1])
+
+    def test_fable_cache_is_refreshed_after_the_line(self):
+        fable = {"percent": 5, "age_s": 9999}
+        statusline.read_fable_weekly.return_value = fable
+        self.run_main()
+        statusline._maybe_refresh_fable.assert_called_once_with(fable)
+
+    def test_dead_sessions_are_cleared_once_a_day(self):
+        self.dir.mkdir()
+        dead = self.dir / "dead.json"
+        for expected in (False, True):
+            dead.write_text("{}", encoding="utf-8")
+            os.utime(dead, (1, 1))
+            self.run_main()
+            self.assertEqual(dead.exists(), expected)
 
 
 if __name__ == "__main__":

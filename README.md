@@ -9,8 +9,9 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/iM3SK/cc-aio-mon/badge)](https://scorecard.dev/viewer/?uri=github.com/iM3SK/cc-aio-mon)
 [![Bandit scan](https://github.com/iM3SK/cc-aio-mon/actions/workflows/bandit.yml/badge.svg?branch=main&event=push)](https://github.com/iM3SK/cc-aio-mon/actions/workflows/bandit.yml)
 
-The Bandit badge tracks report publication; findings are reviewed in
-[code scanning](https://github.com/iM3SK/cc-aio-mon/security/code-scanning).
+The Bandit badge tracks report publication. The maintainer reviews the findings in
+GitHub code scanning, which is visible only to people with write access; the
+[workflow runs](https://github.com/iM3SK/cc-aio-mon/actions/workflows/bandit.yml) are public.
 
 **Real-time terminal monitor for Claude Code CLI.** Track context window usage, API rate limits, session costs, burn rate, and cache performance — all in one compact TUI dashboard. Stdlib only (Python 3.8+), cross-platform.
 
@@ -81,11 +82,11 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 - **Official stdin JSON** — reads Claude Code's `statusLine` JSON protocol via stdin: the values Claude Code reports, in real time. Desktop app sessions, which have no statusline, are estimated from their transcripts.
 - **Two-tier architecture** — `statusline.py` (single-line status bar, triggered per Claude Code event) + `monitor.py` (fullscreen TUI, polls temp files independently).
 - **Temp file IPC** — atomic JSON snapshots + JSONL history in `$TMPDIR/claude-aio-monitor/`. No sockets, no databases, no shared memory. Works across terminal sessions.
-- **Progress bars with configurable ranges** — BRN (default 0-10.0 $/min), CTR (default 0-10.0 %/min), CST (default 0-$1000) plus standard 0-100% bars for APR, CHR, CTX, 5HL, FBL, 7DL. Ceilings tunable via env vars (`CC_MON_BRN_MAX`, `CC_MON_CTR_MAX`, `CC_MON_CST_MAX`). Statusline 5HL/FBL/7DL segments also show a reset countdown (`→ 2h 15m`, `→ 6d 12h`) alongside the percentage.
+- **Progress bars with configurable ranges** — BRN (default 0-10.0 $/min), CTR (default 0-10.0 %/min), CST (default 0-$1000) plus standard 0-100% bars for APR, CHR, CTX, 5HL, FBL, 7DL, SPL. Ceilings tunable via env vars (`CC_MON_BRN_MAX`, `CC_MON_CTR_MAX`, `CC_MON_CST_MAX`). Statusline 5HL/FBL/7DL segments also show a reset countdown (`→ 2h 15m`, `→ 6d 12h`) alongside the percentage.
 - **Smart warnings** — blinking alerts under the session line: `CTF <Nm` when the context would fill in under 30 minutes at the current context rate (CTR), and `BRN` when the burn rate exceeds `CLAUDE_WARN_BRN`.
 - **Cross-session cost tracking** — TDY (today) and WEK (rolling 7-day) aggregate cost across all Claude Code sessions, in a terminal and in the desktop app.
 - **Token usage stats** — press `t` for a per-model token breakdown (In / Out / Calls, plus Cache Read and Cache Write rows when non-zero), session count, active days, streaks, longest session, and most active day. Reads `~/.claude/projects/` transcripts. Filterable by All Time / Last 7 Days / Last 30 Days. Initial loading and period changes run in the background so the modal remains responsive. Model bars and daily peak (PEAK) count all token types: input + output + cache_read + cache_write.
-- **Update manager** — press `u` to check for updates. Shows current vs remote version, new commits, changelog preview, and safety warnings. Press `a` to apply.
+- **Update manager** — press `u` to check for updates; a result older than a minute is checked again. Shows current vs remote version, new commits, changelog preview, and safety warnings. Press `a` to apply.
 <p align="center">
   <a href="screenshots/cc-aio-mon-stats.png"><img src="screenshots/cc-aio-mon-stats.png" alt="CC AIO MON — token stats modal, All Time period: sessions, active days, streak, longest session, peak day and a per-model breakdown with cache tokens"></a><br>
   <sub><b>Token stats</b> (<code>t</code>) — per-model token breakdown, sessions, streaks and peak-day.</sub>
@@ -107,23 +108,23 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 </p>
 
 - **Cross-platform** — Windows (Terminal, PowerShell, Git Bash), macOS (Terminal, iTerm2), Linux. CI-tested: Ubuntu (Python 3.8, 3.10, 3.11, 3.12, 3.13, 3.14), Windows (Python 3.12), macOS (Python 3.12).
-- **Nord truecolor palette** — ANSI 24-bit color where every color has one meaning: Aurora marks status (green = ok, yellow = warning, orange = elevated, red = critical) and money (purple); Frost marks metric codes, hotkeys and informational bars; Snow Storm carries values; Polar Night carries separators and secondary text. The legend (`l`) lists the same key. Note: the Nord red/green pair is **not colorblind-safe** (similar luminance for deuteranopia/protanopia); every metric also carries a text label + numeric value, so color is redundant context only.
-- **Responsive layout** — statusline drops right segments for narrow terminals. Dashboard compresses sections automatically.
+- **Nord truecolor palette** — ANSI 24-bit color where every color has one meaning. On a light terminal set `CC_AIO_MON_THEME=light`: the meanings stay, the shades get darker. Aurora marks status (green = ok, yellow = warning, orange = elevated, red = critical) and money (purple); Frost marks metric codes, hotkeys and informational bars; Snow Storm carries values; Polar Night carries separators and secondary text. The legend (`l`) lists the same key. Note: the Nord red/green pair is **not colorblind-safe** (similar luminance for deuteranopia/protanopia); every metric also carries a text label + numeric value, so color is redundant context only.
+- **Responsive layout** — statusline drops right segments for narrow terminals. When the dashboard does not fit the height, the least important rows go first, the session cost stays, and the footer says how many rows are hidden.
 - **Multi-session** — auto-detects CLI sessions via temp files and desktop app sessions via their transcripts. Scrolling two-section picker (CLI / desktop app) for multiple sessions. Press `s` to switch anytime. The picker and dashboard header show Claude Code's auto-generated session title (`ai-title` records in the transcript) when no explicit `session_name` is set; falls back to the UUID prefix if neither is available. On the dashboard, an auto-generated ai-title label is capped at 24 characters; the picker shows the full title.
 - **Stale detection** — sessions idle > 30 minutes get dimmed metrics with last known values preserved. See [Session States](#session-states) for a visual example.
 - **Auto-purge** — dead session snapshots older than 48 hours are automatically cleaned up from the temp directory; their history stays 8 days so WEK still counts the whole week.
-- **Release check (RLS)** — background version check against GitHub once per hour. Shows green "up to date" or blinking red "update available" in the dashboard. Disable with `CC_AIO_MON_NO_UPDATE_CHECK=1`.
+- **Release check (RLS)** — background version check against GitHub once per hour. Shows a green `Up to date` or a blinking yellow `vX.Y.Z available` in the dashboard. Disable with `CC_AIO_MON_NO_UPDATE_CHECK=1`.
 - **Menu modal** — press `m` to open the navigation hub. Quick access to all features: refresh, session switch, legend, token stats, agents fan-out, cost breakdown, Anthropic Pulse, update manager.
-- **Agents fan-out** — press `a` for a live view of the subagents / Workflow agents spawned by the watched session: active/total count, summed token usage, and a per-agent list (id, tokens, last tool) sorted by recency, refreshed while the modal is open. Press `f` to toggle an **active-only** filter that hides idle agents (a non-destructive "clear board" — nothing on disk is touched). Reads each agent's transcript under `~/.claude/projects/<proj>/<session>/subagents/agent-*.jsonl` (lazy, TTL-cached, containment-checked). When a Task or Workflow fans out across dozens of agents, you can see it happen in real time.
+- **Agents fan-out** — press `a` for a live view of the subagents / Workflow agents spawned by the watched session: active/total count, summed token usage, and a per-agent list (id, tokens, last tool) sorted by recency, refreshed while the modal is open. An agent counts as active until its transcript holds a final answer, also during a long tool call; without one it counts as finished after 30 minutes of silence. The newest 256 agents are read; the modal names the number of older ones. Press `f` to toggle an **active-only** filter that hides finished agents (a non-destructive "clear board" — nothing on disk is touched). Reads each agent's transcript under `~/.claude/projects/<proj>/<session>/subagents/agent-*.jsonl` (lazy, TTL-cached, containment-checked). When a Task or Workflow fans out across dozens of agents, you can see it happen in real time.
 <p align="center">
   <a href="screenshots/cc-aio-mon-agents.png"><img src="screenshots/cc-aio-mon-agents.png" alt="CC AIO MON — agents fan-out modal showing 3 active of 4 agents, summed token usage, and a per-agent list with token counts and last tool"></a><br>
   <sub><b>Agents fan-out</b> (<code>a</code>) — live subagent / Workflow view: active/total, summed tokens, per-agent tokens and last tool.</sub>
 </p>
-- **Cost breakdown** — press `c` for two scopes: **LAST REQUEST (est.)** shows last-message token costs from `current_usage`; **SESSION BREAKDOWN (est.)** aggregates the entire session from transcript JSONL with per-record model pricing and reconciliation against server-reported CST (warn tag if delta >15%). CST displays `0.00 $` for a reported zero and `n/a` for missing or invalid data. The detail explains missing usage or an unavailable transcript estimate, and shows the estimate total even without a reported CST. Also shows cache savings percentage and burn rate over time bars. When non-zero, **WSR / WFR** rows surface server-side tool calls (`web_search_requests` / `web_fetch_requests` from `usage.server_tool_use`) and **TIE / T5M** rows split cache-creation tokens between the 1-hour and 5-minute ephemeral TTLs.
-- **Anthropic Pulse** — press `p` for real-time Anthropic backend stability. Weighted score (0-100) from `status.claude.com` + HTTPS probe on `api.anthropic.com/v1/messages` (TLS + HTTP latency). The score uses only the components coding depends on (Claude API, Claude Code): their worst status and the incidents that list them or no component at all; incidents elsewhere (e.g. claude.ai) and the page-wide indicator are shown but not scored. Scheduled maintenance is listed with its window. Rolling-median smoothed verdict (`SAFE TO CODE` / `DEGRADED` / `NOT SAFE TO CODE`). Per-model tagging of active incidents (opus/sonnet/haiku) — prefers `incidents[].components[]` array, falls back to regex on title. JSONL history in `$TMPDIR/claude-aio-monitor/pulse.jsonl` with hybrid cleanup (24h age cutoff on startup + runtime rotation at 1 MB). **Zero token cost, zero API key required.**
+- **Cost breakdown** — press `c` for two scopes: **LAST REQUEST (est.)** shows last-message token costs from `current_usage`; **SESSION BREAKDOWN (est.)** aggregates the entire session from transcript JSONL with per-record model pricing and reconciliation against server-reported CST (warn tag if delta >15%). CST displays `0.00 $` for a reported zero and `n/a` for missing or invalid data. The detail explains missing usage or an unavailable transcript estimate, and shows the estimate total even without a reported CST. Also shows cache savings percentage and burn rate over time bars. When non-zero, **WSR / WFR** rows count web searches and web fetches: Claude Code's own `WebSearch` / `WebFetch` calls and server-side ones (`usage.server_tool_use`) and **TIE / T5M** rows split cache-creation tokens between the 1-hour and 5-minute ephemeral TTLs.
+- **Anthropic Pulse** — press `p` for real-time Anthropic backend stability. Weighted score (0-100) from `status.claude.com` + HTTPS probe on `api.anthropic.com/v1/messages` (TLS + HTTP latency). The score uses only the components coding depends on (Claude API, Claude Code): their worst status and the incidents that list them or no component at all; incidents elsewhere (e.g. claude.ai) and the page-wide indicator are shown but not scored. Scheduled maintenance is listed with its window. Rolling-median smoothed verdict (`SAFE TO CODE` / `DEGRADED` / `NOT SAFE TO CODE`). Per-model tagging of active incidents (fable/mythos/opus/sonnet/haiku) — prefers `incidents[].components[]` array, falls back to regex on title. JSONL history in `$TMPDIR/claude-aio-monitor/pulse.jsonl` with hybrid cleanup (24h age cutoff on startup + runtime rotation at 1 MB). **Zero token cost, zero API key required.**
 - **Security hardened** — session ID regex validation (`[a-zA-Z0-9_-]{1,128}`) with Windows reserved-device-name rejection (`CON`/`PRN`/`AUX`/`NUL`/`COM0-9`/`LPT0-9`, case-insensitive), C0/C1 control character sanitization, atomic writes via `NamedTemporaryFile`, symlink/junction rejection on the temp data directory and `~/.claude/projects/`, transcript containment checks, and bounded reads for JSON, JSONL, transcripts, Pulse responses, and post-update source checks.
 - **Singleton lock** — only one interactive `py monitor.py` can run at a time; a second attempt exits with a clear error pointing at `$TMPDIR/claude-aio-monitor/monitor.lock`. The `--list` mode is exempt.
-- **Crash-log rotation** — `monitor-crash.log` rotates to `.log.1` at 1 MB so repeated crashes don't fill the disk.
+- **Crash log** — a crash is written to `monitor-crash.log` and its path is printed in the terminal; the previous one is kept as `.log.1`, so there are at most two.
 - **File-IPC schema versioning** — snapshots and history entries carry `_schema_version`; `monitor.load_state()` refuses snapshots newer than it understands. See [docs/FILE-IPC-CONTRACT.md](docs/FILE-IPC-CONTRACT.md).
 
 ## Session States
@@ -140,7 +141,7 @@ The dashboard distinguishes **active** and **inactive** sessions. An active sess
   <sub><b>Session picker</b> (<code>s</code>) — CLI and desktop app sessions in two sections; move the cursor and press <code>Enter</code> (see <a href="#session-picker">Session Picker</a>).</sub>
 </p>
 
-Press `r` to force a refresh (resets the stale timer if new data has arrived), or `s` to switch to a different session from the picker. If the session has truly ended and you want it out of the picker, delete its JSON/JSONL pair from `$TMPDIR/claude-aio-monitor/`.
+Press `r` to read the files at once (the time since the last update goes back to zero only when new data has arrived), or `s` to switch to a different session from the picker. If the session has truly ended and you want it out of the picker, delete its JSON/JSONL pair from `$TMPDIR/claude-aio-monitor/`.
 
 ## Metrics at a Glance
 
@@ -156,23 +157,24 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 | **5HL** | 5-hour rate limit usage + reset countdown (`→ 2h 15m`) | 0-100% | statusline + dashboard |
 | **FBL** | Fable weekly pool usage + reset countdown — shown only on plans that have the pool; read from Claude Code's cached `/usage` data (see below) | 0-100% | statusline + dashboard |
 | **7DL** | 7-day rate limit usage + reset countdown (`→ 6d 12h`) | 0-100% | statusline + dashboard |
+| **SPL** | Spend limit usage + reset countdown; only for accounts behind a company gateway that sets one | 0-100% | statusline + dashboard |
 | **BRN** | Cost burn rate | 0-10.0 $/min (env: `CC_MON_BRN_MAX`) | statusline + dashboard |
 | **CTR** | Context consumption rate | 0-10.0 %/min (env: `CC_MON_CTR_MAX`) | dashboard |
 | **CTF** | Context-full warning: minutes until the context fills at the current CTR, shown under 30 min (`CTF <25m`) while the context grows; it ends 2 minutes after the last request | — | dashboard |
 | **CST** | Session cost | 0-$1000 (env: `CC_MON_CST_MAX`) | statusline + dashboard |
-| **TDY** | Today's cost (all sessions) | — | dashboard |
-| **WEK** | Rolling 7-day cost (all sessions) | — | dashboard |
+| **TDY** | Today's cost (all sessions; those of the desktop app are estimated, `est.`) | — | dashboard |
+| **WEK** | Rolling 7-day cost (all sessions; those of the desktop app are estimated, `est.`) | — | dashboard |
 | **LNS** | Lines added / removed | — | dashboard |
 | **NOW** | Current clock time | HH:MM:SS | dashboard |
 | **UPD** | Last data update age | — | dashboard |
-| **RLS** | Release status (up to date / update available) | — | dashboard |
+| **RLS** | Release status (`Up to date` / `vX.Y.Z available` / `check off`) | — | dashboard |
 | **SES** | Total sessions | — | usage stats modal |
 | **DAY** | Active days | — | usage stats modal |
 | **STK** | Streak (current/best) | — | usage stats modal |
 | **LSS** | Longest session | — | usage stats modal |
 | **PEAK** | Most active day (peak tokens) | — | usage stats modal |
-| **WSR** | Web search requests (server-side tool use) | — | cost breakdown modal |
-| **WFR** | Web fetch requests (server-side tool use) | — | cost breakdown modal |
+| **WSR** | Web searches (their fees are not part of the cost estimate) | — | cost breakdown modal |
+| **WFR** | Web fetches | — | cost breakdown modal |
 | **TIE** | Cache-creation tokens, 1-hour ephemeral TTL | — | cost breakdown modal |
 | **T5M** | Cache-creation tokens, 5-minute ephemeral TTL | — | cost breakdown modal |
 
@@ -180,7 +182,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 
 ### Statusline
 
-Runs automatically on each Claude Code status update via stdin JSON. Outputs a single ANSI-colored line: PRJ (when enabled) │ Model │ EFF │ CTX │ CCH │ 5HL → countdown │ FBL → countdown │ 7DL → countdown │ CST │ BRN. Trailing segments drop when terminal is narrow (FBL drops before 7DL; CCH drops after BRN and CST, before FBL; EFF drops after CST, before PRJ; PRJ drops after EFF, before CCH). No background padding — CC notifications share the right side of the row. APR and CHR live only in the dashboard where the horizontal space isn't constrained.
+Runs automatically on each Claude Code status update via stdin JSON. Outputs a single ANSI-colored line: PRJ (when enabled) │ Model │ EFF │ CTX │ CCH │ 5HL → countdown │ FBL → countdown │ 7DL → countdown │ SPL → countdown │ CST │ BRN. Trailing segments drop when terminal is narrow (FBL drops before 7DL; SPL drops after 7DL; CCH drops after BRN and CST, before FBL; EFF drops after CST, before PRJ; PRJ drops after EFF, before CCH). The line stays 4 columns narrower than the terminal, the margin Claude Code keeps for itself. No background padding — CC notifications share the right side of the row. APR and CHR live only in the dashboard where the horizontal space isn't constrained.
 
 **FBL — Fable weekly pool.** The [Claude Code statusline protocol](https://code.claude.com/docs/en/statusline) supplies the 5-hour and 7-day limits (plus `spend_limit`) but no per-model weekly pool, so FBL is read from Claude Code's own, undocumented usage cache (`cachedUsageUtilization` in `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) — the data `/usage` shows. OAuth credentials are never read. The segment appears only when that cache holds a valid Fable bucket for the logged-in account; a copy older than 30 minutes (or twice the refresh interval, when that is longer) is shown dimmed with `~`, and one older than a day or past its reset is hidden. The internal, version-dependent refresher is best effort: it sends a `get_usage` control request without a prompt to a detached `claude -p`, with hooks disabled and session persistence disabled. The statusline starts it only from an existing valid Fable cache; if the cache is missing or you switch accounts, run `/usage` once to bootstrap it. The monitor starts it for desktop app sessions, also without a cache. Set `CC_AIO_MON_FABLE_REFRESH_SEC=0` to keep the cache read-only — see [CONFIGURATION.md](docs/CONFIGURATION.md).
 
@@ -219,20 +221,22 @@ python3 monitor.py --refresh 1000  # custom refresh interval (ms, default 500)
 |-----|--------|---------|
 | `q` | Quit | dashboard |
 | `m` | Menu (navigation hub) | dashboard |
-| `r` | Force refresh (resets stale timer) | dashboard |
+| `r` | Read the files at once | dashboard |
 | `s` | Switch session (picker) | dashboard |
 | `t` | Token usage stats (per-model breakdown) | dashboard |
 | `c` | Cost breakdown (token costs, cache savings, burn rate over time) | dashboard |
 | `u` | Update manager (version check, changelog) | dashboard |
 | `a` | Agents fan-out (live subagent / Workflow view for the watched session) | dashboard |
-| `a` | Apply update (fetches + runs `git pull --ff-only`) | inside update modal only |
+| `a` | Apply update (fast-forward to the commit shown) | inside update modal only |
 | `p` | Anthropic Pulse (backend stability modal) | dashboard |
 | `l` | Toggle legend overlay | dashboard |
 | `1` / `2` / `3` | Switch period (all / 7d / 30d) | inside token-stats modal only |
-| `f` | Toggle active-only filter (hide idle agents) | inside agents modal only |
+| `f` | Toggle active-only filter (hide finished agents) | inside agents modal only |
 | `↑` `↓` / `j` `k` / `PgUp` `PgDn` / `Home` `End` / mouse wheel | Scroll the open modal (content taller than the terminal) | inside any modal |
 | `↑` `↓` / `j` `k` / `PgUp` `PgDn` / `Home` `End` / mouse wheel | Move the cursor | session picker only |
 | `Enter` | Open the session under the cursor | session picker only |
+| `Esc` or any other key | Close the open modal (`q` quits) | inside any modal |
+| `Ctrl+Z` | Suspend; `fg` brings the monitor back (macOS / Linux) | anywhere |
 
 ### Session Picker
 
@@ -269,7 +273,7 @@ The Claude desktop app runs Claude Code without its terminal interface, so the `
 Claude Code ──stdin JSON──> statusline.py ──> terminal (single-line ANSI status bar)
                                  |
                                  v
-                         $TMPDIR/claude-aio-monitor/        (macOS/Linux: /tmp | Windows: %TEMP%)
+                         $TMPDIR/claude-aio-monitor/        (Linux: /tmp | macOS: /var/folders/…/T | Windows: %TEMP%)
                          ├── {session_id}.json    (atomic snapshot)
                          └── {session_id}.jsonl   (append-only history)
                                  |
@@ -292,7 +296,7 @@ Both scripts import shared.py for shared BRN/CTR calculation.
 | 50-79% | Yellow | Approaching limits |
 | >= 80% | Red | Critical |
 
-The ranges apply to CTX, 5HL, FBL, 7DL and CTR in the statusline and the dashboard. CHR is judged by its miss rate: yellow at a 50 % hit rate or less, red at 20 % or less. BRN turns yellow above `CLAUDE_WARN_BRN`. Cost values (CST, TDY, WEK, cost breakdown) are purple and have no threshold; APR is a blue informational bar. 5HL and FBL turn dim with `~` before the percentage once the value shown is older than 30 minutes (5HL: a last known value shown because the current event carried no rate limits). CCH uses its own time-based scale: green countdown, yellow below 20 % of the cache TTL, red once the cache is cold.
+The ranges apply to CTX, 5HL, FBL, 7DL, SPL and CTR in the statusline and the dashboard. CHR is judged by its miss rate: yellow at a 50 % hit rate or less, red at 20 % or less. BRN turns yellow above `CLAUDE_WARN_BRN`. Cost values (CST, TDY, WEK, cost breakdown) are purple and have no threshold; APR is a blue informational bar. 5HL and FBL turn dim with `~` before the percentage once the value shown is older than 30 minutes (5HL: a last known value shown because the current event carried no rate limits). CCH uses its own time-based scale: green countdown, yellow below 20 % of the cache TTL, red once the cache is cold.
 
 ## Configuration
 
@@ -307,13 +311,14 @@ The ranges apply to CTX, 5HL, FBL, 7DL and CTR in the statusline and the dashboa
 | `CC_MON_DESKTOP_CTX` | `0` (auto-compact window) | dashboard | Window (tokens) behind CTX of desktop app sessions; set it to your `/autocompact` size. |
 | `CC_AIO_MON_FABLE_REFRESH_SEC` | `300` | both | Usage-cache refresh interval (FBL; all limits of desktop app sessions); `0` keeps the cache read-only |
 | `CC_AIO_MON_REMOTE` | *(unset)* | dashboard + updater | Accepted `origin` URL for self-update (e.g. your fork) |
+| `CC_AIO_MON_THEME` | *(unset)* | statusline + dashboard | `light` for terminals with a light background |
 | `CLAUDE_CONFIG_DIR` | *(unset)* | all | Claude Code config directory (transcripts and `.claude.json`); defaults to `~/.claude` and `~` |
 | `CC_AIO_MON_NO_UPDATE_CHECK` | *(unset)* | dashboard | Set to `1` to disable background release check |
 | `CC_AIO_MON_NO_PULSE` | *(unset)* | dashboard | Set to `1` to disable background Anthropic Pulse worker (no requests to Anthropic; for zero outbound traffic also set `CC_AIO_MON_NO_UPDATE_CHECK`) |
 
 Full reference with types and edge cases: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
-Env-var prefix convention: `CLAUDE_*` variables are shared with broader Claude tooling (warn/crit thresholds, burn warn); `CC_AIO_MON_*` are project-wide toggles (opt-out switches for background worker threads); `CC_MON_*` are dashboard-specific limit overrides for bar ceilings.
+Env-var prefix convention: `CLAUDE_STATUS_*` and `CLAUDE_WARN_*` are this project's own older names, kept for compatibility; Claude Code does not read them. `CLAUDE_CONFIG_DIR` is Claude Code's own variable. `CC_AIO_MON_*` are project-wide settings; `CC_MON_*` are dashboard-specific limit overrides for bar ceilings.
 
 Bars are designed for typical heavy usage (24/7 API Opus). If your bar pins at 100%, raise the corresponding env var. Defaults are generous — most users should never see them pinned.
 
@@ -327,11 +332,11 @@ export CLAUDE_STATUS_CRIT=90
 
 ### IPC Details
 
-- State files: atomic write via `NamedTemporaryFile` + `os.replace()` (no partial reads)
+- State files: atomic write via `NamedTemporaryFile` + `Path.replace()` (no partial reads)
 - History: append-only JSONL, written only after snapshot succeeds — keeps `.json` and `.jsonl` in sync
 - Auto-trimmed when file exceeds 1 MB (keeps the newest entries, up to 1000 and 512 KB, plus the first and last cost of the last 8 active days, so TDY and WEK stay exact)
 - Stale `.tmp` files older than 60 seconds cleaned up automatically
-- Dead sessions auto-purged: the `.json` snapshot after 48 hours, the `.jsonl` history 8 days after its last write
+- Dead sessions auto-purged: the `.json` snapshot after 48 hours, the `.jsonl` history 8 days after its last write, its `.jsonl.lock` an hour after the history is gone. The statusline does this once a day, the monitor whenever it lists sessions
 - Session detection: files older than 30 minutes marked as stale unless Claude Code still has the session open — metrics dimmed, `Session Inactive (Nm)` header shown with minutes-since-last-update, last known values preserved (see [Session States](#session-states))
 
 ### Security
@@ -340,11 +345,11 @@ export CLAUDE_STATUS_CRIT=90
 |---------|------------|
 | Session ID validation | Strict regex `[a-zA-Z0-9_-]{1,128}` prevents path traversal; Windows reserved device names (`CON`/`PRN`/`AUX`/`NUL`/`COM0-9`/`LPT0-9`) rejected case-insensitively |
 | Input sanitization | C0/C1 control characters + bidi overrides stripped before terminal output |
-| File size limits | JSON capped at 1 MB, JSONL at 2 MB (10 MB for cross-session aggregation) — oversized files skipped |
+| File size limits | JSON capped at 1 MB (larger files are skipped); of a longer JSONL history the last 2 MB are read (10 MB for cross-session aggregation) |
 | Atomic writes | Unpredictable temp filenames prevent symlink attacks |
 | Directory validation | `lstat()` + `S_ISDIR` verification — rejects symlinks, NTFS junctions, and defends against TOCTOU races |
 | TOCTOU prevention | Single open + bounded read instead of separate stat + read |
-| Directory permissions | Temp directory created with `0o700` where supported |
+| Directory permissions | Temp directory created with `0o700` where supported; on macOS and Linux one that belongs to another user is neither read nor written |
 | CJK-aware truncation | `unicodedata.east_asian_width()` prevents terminal overflow from fullwidth characters |
 | Thread safety | `_update_result` protected by `threading.Lock` — safe across Python implementations |
 | Graceful shutdown | SIGTERM handler + atexit restore terminal state |
@@ -359,14 +364,14 @@ export CLAUDE_STATUS_CRIT=90
   - Windows: must be installed separately (not bundled with Windows)
   - No pip packages needed — stdlib only. See [platform setup guide](#setup).
 - **Claude Code CLI** with statusline support — for the statusline and full metrics. Claude desktop app sessions are shown without it (estimated from transcripts).
-- **Truecolor terminal** — Windows Terminal, iTerm2, Alacritty, Kitty, or any terminal supporting ANSI 24-bit color
+- **Truecolor terminal** — Windows Terminal, iTerm2, Terminal.app since macOS 26, Alacritty, Kitty, or any terminal supporting ANSI 24-bit color
 - **80 columns** minimum recommended
 
 ## Known Limitations
 
 - **Refresh between events** — the statusline runs only on Claude Code events (see [How It Works](#how-it-works)), so between them the dashboard shows the last reported values. Set `refreshInterval` in the `statusLine` block to refresh on a timer.
 - **Desktop app sessions are estimates** — see [Desktop app sessions](#desktop-app-sessions).
-- **Pricing drift** — model prices are hardcoded snapshots of Anthropic's published rates at release time. If Anthropic adjusts pricing, cost breakdown numbers drift until the next release. Cost breakdown stores explicit per-model per-1M-token rates; cache-read rates are roughly 0.1× and 5-minute cache writes 1.25× the model's input rate, 1-hour cache writes 2×. Current priced families: Fable (5 / 5.1 / 5.2), Mythos (5 / 5.1 / 5.2), Opus (4 / 4.1 / 4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5 / 5.6), Sonnet (4 / 4.5 / 4.6 / 5 / 5.5 / 5.6), Haiku (3.5 / 4.5 / 5.5). Cache-read rates are lower on Fable and Mythos 5.1 / 5.2 (0.025×), Opus 5.5 / 5.6 (0.05×), and Sonnet 5.5 / 5.6 (0.05×). Haiku 5.5 bills a prompt above 100K tokens at 5× its base rates. A model missing from the list is priced at Sonnet-tier rates and marked `model price unknown`. Fast mode (Fable and Mythos 5.2, Opus 5.6, Opus 5.5, Opus 5, Opus 4.8) applies the cache multipliers on top of its own rates.
+- **Pricing drift** — model prices are hardcoded snapshots of Anthropic's published rates at release time. If Anthropic adjusts pricing, cost breakdown numbers drift until the next release. Cost breakdown stores explicit per-model per-1M-token rates; cache-read rates are roughly 0.1× and 5-minute cache writes 1.25× the model's input rate, 1-hour cache writes 2×. Current priced families: Fable (5 / 5.1 / 5.2), Mythos (5 / 5.1 / 5.2), Opus (4 / 4.1 / 4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5 / 5.6), Sonnet (4 / 4.5 / 4.6 / 5 / 5.5 / 5.6), Haiku (3.5 / 4.5 / 5.5). Cache-read rates are lower on Fable and Mythos 5.1 / 5.2 (0.025×), Opus 5.5 / 5.6 (0.05×), and Sonnet 5.5 / 5.6 (0.05×). Haiku 5.5 bills a prompt above 100K tokens at 5× its base rates. A model missing from the list is priced at Sonnet-tier rates and marked `model price unknown`. Requests processed in the US (`inference_geo`) cost 1.1×. Fast mode (Fable and Mythos 5.2, Opus 5.6, Opus 5.5, Opus 5, Opus 4.8) applies the cache multipliers on top of its own rates.
 - **Local timezone everywhere** — all timestamps (header clock, daily aggregation, rollback tags like `pre-update-YYYYMMDD-HHMMSS`, pulse JSONL entries) use the machine's local timezone, not UTC. If you ship temp-dir logs to a maintainer in a different zone, clock labels will not line up — report the date plus your TZ offset when filing an issue.
 
 ## Troubleshooting
@@ -385,27 +390,27 @@ Platform-specific troubleshooting is in the setup guides:
 # macOS / Linux
 cd ~/.cc-aio-mon
 python3 update.py             # check only (fetches origin/main, no local changes)
-python3 update.py --apply     # check + git pull
+python3 update.py --apply     # check + update (quit the monitor first)
 ```
 
 ```powershell
 # Windows (PowerShell)
 cd "$env:USERPROFILE\.cc-aio-mon"
 py update.py                  # check only (fetches origin/main, no local changes)
-py update.py --apply          # check + git pull
+py update.py --apply          # check + update (quit the monitor first)
 ```
 
-Without `--apply` the script **leaves your working tree alone** — it fetches `origin/main` and shows you what would change (version, new commits, CHANGELOG preview) and only pulls when you add `--apply`. It aborts safely if your working tree is dirty, you're on a different branch, or history has diverged.
+Without `--apply` the script **leaves your working tree alone** — it fetches `origin/main` and shows you what would change (version, new commits, CHANGELOG preview) and changes files only when you add `--apply`: it moves to exactly the commit it has shown. It aborts safely if your working tree is dirty, you're on a different branch, history has diverged, the offered version is lower than yours, or the monitor is still running.
 
-**From inside the monitor:** you can also update without leaving the TUI — press `u` to open the update manager (current vs remote version, new commits, changelog preview, safety warnings), then `a` to apply. It runs the same `git pull --ff-only` + post-pull syntax check as `update.py --apply`; restart the monitor afterwards to load the new code.
+**From inside the monitor:** you can also update without leaving the TUI — press `u` to open the update manager (current vs remote version, new commits, changelog preview, safety warnings), then `a` to apply. It runs the same checks, fast-forward and syntax check as `update.py --apply`; restart the monitor afterwards to load the new code.
 
-**Rollback safety:** before each `--apply` pull, a `pre-update-YYYYMMDD-HHMMSS` git tag is created automatically. If anything breaks after the update, recover with:
+**Rollback safety:** before each `--apply`, a `pre-update-YYYYMMDD-HHMMSS` git tag is created automatically. If anything breaks after the update, recover with:
 
 ```bash
 git reset --hard pre-update-YYYYMMDD-HHMMSS
 ```
 
-(The exact tag name is printed during update.) Both update paths record the original commit before pulling. Failed Git checks block the pull; missing, unreadable or syntactically invalid runtime files fail verification. The CLI exits with code 1 and the TUI displays an error with the recovery commit. “Update complete” is shown only after successful verification. Recovery is manual; no reset is performed automatically.
+(The exact tag name is printed during update.) Both update paths record the original commit first. Failed Git checks block the update; missing, unreadable or syntactically invalid runtime files fail verification. The CLI exits with code 1 and the TUI displays an error with the recovery commit. “Update complete” is shown only after successful verification. Recovery is manual; no reset is performed automatically.
 
 **Manual fallback** — if you prefer plain git:
 
@@ -417,9 +422,9 @@ git -C ~/.cc-aio-mon pull
 git -C "$env:USERPROFILE\.cc-aio-mon" pull
 ```
 
-The path in `settings.json` does not change between versions — `git pull` updates the project source, and Claude Code picks up the new code on the next session. No changes to `settings.json` needed.
+The path in `settings.json` does not change between versions, so no changes to `settings.json` are needed.
 
-After updating, restart Claude Code to pick up the new statusline. Optionally re-run `check-requirements.ps1` / `check-requirements.sh` from the repo directory to verify system requirements still pass.
+After updating, start the monitor again. Claude Code does not need a restart: the statusline runs the new code from its next redraw. Optionally re-run `check-requirements.ps1` / `check-requirements.sh` from the repo directory to verify system requirements still pass.
 
 ## Documentation
 
@@ -439,7 +444,7 @@ python3 -c "import py_compile, shared; [py_compile.compile(f, doraise=True) for 
 
 Tests live in `tests/` (per-module split as of v1.12.0); `python3 tests.py` runs them all via `unittest discover`. See CONTRIBUTING.md for full guidelines.
 
-The file list comes from `shared.PY_FILES` (single source of truth since v1.10.2). `update.py`'s post-pull syntax check uses the same tuple, so a new runtime module added to the project only needs to be appended to `PY_FILES` in one place.
+The file list comes from `shared.PY_FILES` (single source of truth since v1.10.2). `update.py`'s syntax check after an update uses the same tuple, so a new runtime module added to the project only needs to be appended to `PY_FILES` in one place.
 
 Open an issue first for anything non-trivial so the approach can be discussed before work begins. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for full guidelines.
 

@@ -1,5 +1,76 @@
 # Changelog
 
+## v1.22.0 — 2026-12-26
+
+**New:**
+- **Light theme.** `CC_AIO_MON_THEME=light` keeps the meaning of every color and
+  uses shades readable on a white background (contrast at least 4.5:1).
+- **Spend limit (SPL).** Accounts behind a company gateway with a spend limit see
+  its usage, reset time and amounts in the statusline and the dashboard.
+- **Ctrl+Z suspends the monitor** on macOS and Linux and restores the terminal;
+  `fg` brings it back.
+
+**Costs:**
+- **1-hour cache writes of the last request cost 2× input.** `c` priced them at
+  the 5-minute rate.
+- **Requests processed in the US cost 1.1×** (`inference_geo`).
+- **A forked session counts its copied requests once** in token stats, TDY and WEK.
+- **WSR and WFR count Claude Code's own searches and fetches.** They showed only
+  server-side ones.
+- **Burn rate over time covers the whole session** and names the time span of
+  each third.
+- **Last 7 and 30 days are whole calendar days** in token stats.
+
+**Dashboard:**
+- **A low window hides the least important rows first.** The session cost stays
+  and the footer says how many rows are hidden.
+- **Agents show whether they work.** One in a long tool call stays active, one
+  that has answered is finished. With more than 256 agents the newest are read
+  and the number of older ones is shown.
+- **5HL and 7DL take the newest numbers of all sessions.** A redraw of an idle
+  session no longer passes its old limits off as new, also in the statusline.
+- **BRN and CTR tell zero from unknown,** and TDY and WEK show `n/a` after a
+  failed read.
+- **`r` and the session picker react at once,** and Esc closes a modal without
+  another key.
+- **Token counts just below a million** read `1.0M`, not `1000.0k`.
+- **A crash leaves the full-screen view first,** so the error and the path of the
+  crash log stay readable.
+- **The statusline keeps the 4 columns Claude Code reserves.**
+
+**Update:**
+- **The commit shown is the commit installed.** The version, the changes and the
+  update itself come from one fetched commit.
+- **A lower version is refused.**
+- **A hanging git ends in time** together with its child processes.
+- **The update manager shows the result in every state,** checks again when the
+  last check is older than a minute, and says when checks are off.
+- **An SSH key held only by the agent works.**
+- After an update start the monitor again; Claude Code needs no restart.
+
+**Security:**
+- **A data folder of another user is not read** (macOS, Linux).
+- **Credentials in a remote URL are hidden** in update messages.
+
+**Reliability:**
+- **The statusline waits at most 2 seconds for a locked history** and the monitor
+  0.05 s; both could hang before.
+- **Text with broken Unicode no longer stops the output.**
+- **A snapshot open in the monitor is replaced on the next try** on Windows
+  instead of being lost.
+- **Old session files are cleaned up without the monitor running,** lock files
+  included.
+- **File times in the future** no longer keep a session or its limits fresh.
+- **`CLAUDE_WARN_BRN` ignores invalid values** such as `nan`.
+- **Pulse counts an HTTP 5xx answer as a failure,** not as a fast response.
+- **JSON piped from Windows PowerShell 5.1 with UTF-8** is read.
+
+**Documentation:**
+- README, setup guides, security policy and the file contract match the program.
+  Turning off all network traffic also needs `CC_AIO_MON_FABLE_REFRESH_SEC=0`.
+
+**Tests:** 1252 passing (+119).
+
 ## v1.21.5 — 2026-12-25
 
 **Bug fixes:**

@@ -4,7 +4,7 @@
 session is working in:
 
 ```
-PRJ shop │ Opus 5.5 │ CTX 20% 200k/1M │ 7DL 19% → 5d 11h │ CST $4.12 │ BRN 0.1325 $/min
+PRJ shop │ Opus 5.5 │ CTX 20% 200k/1M │ 7DL 19% → 5d 11h │ CST 4.12 $ │ BRN 0.1325 $/min
 ```
 
 It helps when several sessions run side by side and the terminal title does
@@ -116,8 +116,8 @@ that is empty after that counts as no label.
 ## Narrow terminals
 
 `PRJ` is the first segment, but not the most important one. When the line does
-not fit, segments are dropped in this order: `BRN`, `CST`, `PRJ`, `CCH`, `FBL`,
-`7DL`, `5HL`, `CTX`, model. The limits stay visible longer than the project
+not fit, segments are dropped in this order: `BRN`, `CST`, `EFF`, `PRJ`, `CCH`,
+`FBL`, `7DL`, `SPL`, `5HL`, `CTX`, model. The limits stay visible longer than the project
 name.
 
 ---

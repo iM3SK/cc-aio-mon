@@ -12,6 +12,8 @@ import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+import tests  # noqa: F401  (private temp folder: before the modules under test)
+
 import os
 import pathlib
 import re
@@ -26,6 +28,7 @@ from unittest.mock import patch, MagicMock
 
 import shared
 from shared import (
+    parse_version as _parse_version,
     MAX_FILE_SIZE,
     _ANSI_RE,
     RESERVED_SIDS,
@@ -63,7 +66,6 @@ from monitor import (
     BRN_MAX,
     CTR_MAX,
     CST_MAX,
-    _parse_version,
     _rls_cache,
     _rls_blink,
     VERSION,
@@ -127,77 +129,39 @@ from tests._helpers import (
 # ---------------------------------------------------------------------------
 class TestFitBufHeight(unittest.TestCase):
 
-    # -- clip_tail=True (legend / picker) ------------------------------------
-
-    def test_clip_tail_pads_short_buf(self):
-        buf = ["a", "b"]
-        _fit_buf_height(buf, 10, clip_tail=True)
-        self.assertEqual(len(buf), 10)
-
-    def test_clip_tail_removes_empty_lines(self):
-        buf = ["a", "", "b", "", "c", "", "", ""]
-        _fit_buf_height(buf, 5, clip_tail=True)
-        self.assertLessEqual(len(buf), 5)
-
-    def test_clip_tail_clips_bottom_when_too_tall(self):
-        buf = [str(i) for i in range(30)]
-        _fit_buf_height(buf, 10, clip_tail=True)
-        self.assertEqual(len(buf), 10)
-        # Header preserved, bottom clipped
-        self.assertEqual(buf[0], "0")
-        self.assertEqual(buf[-1], "9")
-
-    def test_clip_tail_rows_zero(self):
-        buf = ["a", "b", "c"]
-        _fit_buf_height(buf, 0, clip_tail=True)
-        self.assertEqual(len(buf), 1)
-
-    def test_clip_tail_rows_one(self):
-        buf = ["a", "b", "c"]
-        _fit_buf_height(buf, 1, clip_tail=True)
-        self.assertEqual(len(buf), 1)
-
-    def test_clip_tail_rows_two(self):
-        buf = ["x"] * 10
-        _fit_buf_height(buf, 2, clip_tail=True)
-        self.assertEqual(len(buf), 2)
-
-    # -- clip_tail=False (dashboard) -----------------------------------------
-
-    def test_dashboard_preserves_tail(self):
+    def test_preserves_tail(self):
         footer = ["sep", "[q]qt"]
-        body = ["line"] * 20
-        buf = body + footer
-        _fit_buf_height(buf, 10, clip_tail=False)
+        buf = ["line"] * 20 + footer
+        self.assertEqual(_fit_buf_height(buf, 10), 12)
         self.assertEqual(len(buf), 10)
         self.assertEqual(buf[-2:], footer)
 
-    def test_dashboard_pads_when_short(self):
+    def test_pads_above_the_footer_when_short(self):
         buf = ["a", "b", "footer1", "footer2"]
-        _fit_buf_height(buf, 20, clip_tail=False)
-        self.assertEqual(len(buf), 20)
+        self.assertEqual(_fit_buf_height(buf, 20), 0)
+        self.assertEqual(buf, ["a", "b"] + [""] * 16 + ["footer1", "footer2"])
 
-    def test_dashboard_removes_empty_lines_from_body(self):
-        footer = ["f1", "f2"]
-        body = ["a", "", "b", "", "c", ""]
-        buf = body + footer
-        _fit_buf_height(buf, 8, clip_tail=False)
-        self.assertEqual(len(buf), 8)
-        self.assertEqual(buf[-2:], footer)
+    def test_blank_lines_go_first(self):
+        buf = ["a", "", "b", "", "c", "", "f1", "f2"]
+        self.assertEqual(_fit_buf_height(buf, 5), 0)
+        self.assertEqual(buf, ["a", "b", "c", "f1", "f2"])
 
-    def test_dashboard_rows_negative(self):
-        buf = ["a", "b"]
-        _fit_buf_height(buf, -5, clip_tail=False)
-        self.assertEqual(len(buf), 1)
+    def test_lowest_rank_goes_first_and_order_stays(self):
+        buf = ["a", "sep", "b", "sep", "c", "f1", "f2"]
+        ranks = {0: 100, 1: 1, 2: 10, 3: 1, 4: 20}
+        self.assertEqual(_fit_buf_height(buf, 6, ranks), 0)  # the lower separator
+        self.assertEqual(buf, ["a", "sep", "b", "c", "f1", "f2"])
+        buf = ["a", "sep", "b", "sep", "c", "f1", "f2"]
+        self.assertEqual(_fit_buf_height(buf, 4, ranks), 1)
+        self.assertEqual(buf, ["a", "c", "f1", "f2"])
 
-    def test_empty_buf(self):
+    def test_tiny_and_bad_heights(self):
+        for rows, size in ((2, 2), (1, 1), (0, 1), (-5, 1), (None, 5)):
+            buf = ["a", "b", "c", "f1", "f2"]
+            _fit_buf_height(buf, rows)
+            self.assertEqual(len(buf), 24 if rows is None else size)
         buf = []
-        _fit_buf_height(buf, 10, clip_tail=True)
-        self.assertEqual(len(buf), 10)
-
-    def test_buf_exactly_target(self):
-        buf = ["x"] * 10
-        _fit_buf_height(buf, 10, clip_tail=True)
+        _fit_buf_height(buf, 10)
         self.assertEqual(len(buf), 10)
 
 
@@ -1795,7 +1759,7 @@ class TestStatsLoadingRegression(unittest.TestCase):
         models = {"claude-opus-4-6": {"input": 10, "output": 0, "calls": 1,
                                       "cache_read": 0, "cache_write": 0}}
         overview = {"sessions": 1, "active_days": set(), "longest_dur_ms": 0,
-                    "first_date": None, "daily_tokens": {}, "truncated": False}
+                    "daily_tokens": {}, "truncated": False}
         # A runner can have less than 30 seconds of monotonic uptime, so t=0
         # does not guarantee an expired cache. Exercise that case explicitly.
         now = 10.0
@@ -2271,8 +2235,16 @@ class TestRlsInDashboard(unittest.TestCase):
         plain = _ANSI_RE.sub("", "\n".join(buf))
         self.assertNotIn("RLS", plain)
 
+    def test_rls_check_off(self):
+        import monitor
+        monitor._rls_cache.update({"t": time.monotonic(), "status": None, "remote_ver": None})
+        plain = _ANSI_RE.sub("", "\n".join(render_frame(_full_data(), [], 80, 45)))
+        self.assertIn("RLS check off", plain)
+        self.assertNotIn("Checking", plain)
+
     def test_rls_checking(self):
         import monitor
+        del os.environ["CC_AIO_MON_NO_UPDATE_CHECK"]
         monitor._rls_cache.update({"t": time.monotonic(), "status": None, "remote_ver": None})
         buf = render_frame(_full_data(), [], 80, 35)
         plain = _ANSI_RE.sub("", "\n".join(buf))
@@ -2311,6 +2283,9 @@ class TestRlsCheckWorker(unittest.TestCase):
             if call_count[0] == 1:          # git fetch
                 r.returncode = fetch_rc
                 r.stdout = ""
+            elif cmd[0] == "rev-parse":
+                r.returncode = 0
+                r.stdout = "c" * 40 + "\n"
             else:                           # git show
                 r.returncode = show_rc
                 r.stdout = show_stdout
@@ -2579,8 +2554,16 @@ class TestRenderUpdateModal(unittest.TestCase):
         plain = _ANSI_RE.sub("", "\n".join(buf))
         self.assertIn(remote_ver, plain)
 
+    def test_check_off_state(self):
+        import monitor
+        monitor._rls_cache.update({"t": time.monotonic(), "status": None, "remote_ver": None})
+        plain = _ANSI_RE.sub("", "\n".join(render_update_modal(80, 24)))
+        self.assertIn("update check is off", plain)
+        self.assertNotIn("Checking", plain)
+
     def test_checking_state(self):
         import monitor
+        del os.environ["CC_AIO_MON_NO_UPDATE_CHECK"]
         monitor._rls_cache.update({"t": time.monotonic(), "status": None, "remote_ver": None})
         buf = render_update_modal(80, 24)
         plain = _ANSI_RE.sub("", "\n".join(buf))
@@ -2751,7 +2734,7 @@ class TestListSessions(unittest.TestCase):
         import monitor
         h = pathlib.Path(self._tmp) / "oldSession.jsonl"
         h.write_text('{"t": 1}\n', encoding="utf-8")
-        old_time = time.time() - monitor.HISTORY_RETENTION_SEC - 60
+        old_time = time.time() - shared.HISTORY_RETENTION_SEC - 60
         os.utime(h, (old_time, old_time))
         list_sessions()
         self.assertFalse(h.exists())
@@ -3783,20 +3766,27 @@ class TestRlsCheckWorkerUsesRunGit(unittest.TestCase):
         """SEC-001 + SEC-010: worker uses run_git exclusively, never raw subprocess.run."""
         from unittest.mock import patch as _patch, MagicMock
         import monitor as _m
-        mock_result = MagicMock(returncode=0, stdout='VERSION = "99.0.0"', stderr="")
+        def git(args, **_kw):
+            out = "c" * 40 if args[0] == "rev-parse" else 'VERSION = "99.0.0"'
+            return MagicMock(returncode=0, stdout=out, stderr="")
+
+        self.addCleanup(_m._rls_cache.update, _m._rls_snapshot())
         try:
             if _m._rls_lock.locked():
                 _m._rls_lock.release()
         except RuntimeError:
             pass
         _m._rls_lock.acquire(blocking=False)
-        with _patch("monitor.run_git", return_value=mock_result) as mock_rg, \
+        with _patch("monitor.run_git", side_effect=git) as mock_rg, \
              _patch("subprocess.run") as mock_sp:
             _m._rls_check_worker()
-        # Exactly 2 run_git calls: fetch + show
-        self.assertEqual(mock_rg.call_count, 2, "expected 2 run_git calls (fetch + show)")
-        self.assertEqual(mock_rg.call_args_list[0].args[0][0], "fetch")
-        self.assertEqual(mock_rg.call_args_list[1].args[0][0], "show")
+        # The version comes from the commit that is offered, not from a name
+        # another fetch can move.
+        self.assertEqual([c.args[0] for c in mock_rg.call_args_list], [
+            ["fetch", "origin", "main"],
+            ["rev-parse", "--verify", "origin/main^{commit}"],
+            ["show", "c" * 40 + ":shared.py"]])
+        self.assertEqual(_m._rls_snapshot()["commit"], "c" * 40)
         # Worker must NOT bypass run_git to call subprocess.run directly
         mock_sp.assert_not_called()
 
@@ -3804,13 +3794,15 @@ class TestRlsCheckWorkerUsesRunGit(unittest.TestCase):
         """The remote VERSION string is shown in the RLS line and update modal."""
         from unittest.mock import patch as _patch, MagicMock
         import monitor as _m
-        res = MagicMock(returncode=0, stdout='VERSION = "99.0.0\x1b]52;c;eA==\x07"',
-                        stderr="")
+        def git(args, **_kw):
+            out = "c" * 40 if args[0] == "rev-parse" else 'VERSION = "99.0.0\x1b]52;c;eA==\x07"'
+            return MagicMock(returncode=0, stdout=out, stderr="")
+
         saved = _m._rls_snapshot()
         self.addCleanup(_m._rls_cache.update, saved)
         # The worker releases _rls_lock in `finally`; take it as _rls_maybe_check does.
         _m._rls_lock.acquire(blocking=False)
-        with _patch("monitor.run_git", return_value=res):
+        with _patch("monitor.run_git", side_effect=git):
             _m._rls_check_worker()
         snap = _m._rls_snapshot()
         self.assertEqual(snap["status"], "update")
@@ -5527,7 +5519,7 @@ class TestFableRow(unittest.TestCase):
 
     def test_rows_and_legend_share_one_table(self):
         labels = [row[1] for row in monitor._RL_ROWS]
-        self.assertEqual(labels, ["5HL", "FBL", "7DL"])
+        self.assertEqual(labels, ["5HL", "FBL", "7DL", "SPL"])
         plain = _ANSI_RE.sub("", "\n".join(render_legend(80, 80)))
         for row in monitor._RL_ROWS:
             self.assertIn(f"{row[1]} {row[2]}", plain)
@@ -6433,7 +6425,7 @@ class TestCostWindows(unittest.TestCase):
                     {"_schema_version": 1, "t": 1_792_000_000, "cost": {"total_cost_usd": 1}}) + "\n",
                     encoding="utf-8")
                 with patch.object(monitor, "DATA_DIR", d), patch.object(monitor, "datetime", Now), \
-                        patch.object(monitor, "is_safe_dir", return_value=True), \
+                        patch.object(monitor, "is_own_dir", return_value=True), \
                         patch.object(monitor, "_baseline_delta",
                                      side_effect=lambda e, s: starts.append(s) or 0.0):
                     monitor.calc_cross_session_costs()

@@ -12,8 +12,13 @@ import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+import tests  # noqa: F401  (private temp folder: before the modules under test)
+
 import json
+import os
 import pathlib
+import random
+import subprocess
 import sys
 import tempfile
 import time
@@ -349,6 +354,22 @@ class TestPulseNetwork(unittest.TestCase):
         with patch("pulse._OPENER.open", side_effect=err):
             lat = pulse._ping_api()
         self.assertIsNotNone(lat)
+
+    def test_ping_api_server_error_is_a_failure(self):
+        import urllib.error as ue
+        for code in (500, 502, 503, 529):
+            err = ue.HTTPError(pulse.PROBE_URL, code, "x", {}, None)
+            with self.subTest(code=code), patch("pulse._OPENER.open", side_effect=err):
+                self.assertIsNone(pulse._ping_api())
+
+    def test_requests_ignore_proxy_settings(self):
+        # A subprocess: the opener is built when the module loads.
+        code = ("import pulse, urllib.request as u; "
+                "print([h.proxies for h in pulse._OPENER.handlers if isinstance(h, u.ProxyHandler)])")
+        env = {**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"}
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True,
+                             cwd=str(pathlib.Path(pulse.__file__).parent), timeout=30)
+        self.assertIn(out.stdout.strip(), ("[]", "[{}]"), out.stderr)
 
     def test_ping_api_timeout(self):
         import socket as sk
@@ -1096,6 +1117,31 @@ class TestPulseCodingScope(unittest.TestCase):
         self.assertIn("…", google)
         api = next(ln for ln in plain if ln.startswith("Claude API"))
         self.assertTrue(api.endswith("operational"))
+
+
+class TestPulseStatistics(unittest.TestCase):
+
+    def setUp(self):
+        pulse._reset_history()
+        self.addCleanup(pulse._reset_history)
+
+    def test_p95_of_twenty_samples(self):
+        for v in random.Random(1).sample(range(10, 210, 10), 20):
+            pulse._record_latency(v)
+        self.assertEqual(pulse._latency_percentiles(), (105, 190))
+
+    def test_verdict_follows_the_smoothed_score(self):
+        for _ in range(4):
+            pulse._smoothed_score(100)
+        with patch.object(pulse, "_fetch_summary", return_value=({}, None)), \
+             patch.object(pulse, "_ping_api", return_value=50), patch.object(pulse, "_append_log"), \
+             patch.object(pulse, "compute_score", return_value={
+                 "score": 20, "verdict": "NOT SAFE TO CODE", "level": "bad", "reason": "r"}), \
+             patch.dict(pulse._snapshot):
+            pulse._refresh_once()
+            snap = pulse.get_pulse_snapshot()
+        self.assertEqual((snap["score"], snap["raw_score"], snap["verdict"], snap["level"]),
+                         (100, 20, "SAFE TO CODE", "ok"))
 
 
 if __name__ == "__main__":

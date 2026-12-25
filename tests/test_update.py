@@ -20,6 +20,8 @@ import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+import tests  # noqa: F401  (private temp folder: before the modules under test)
+
 import os
 import pathlib
 import subprocess
@@ -310,6 +312,14 @@ class TestGitCmd(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class TestUpdateChecks(unittest.TestCase):
 
+    _VERSION = (0, f'VERSION = "{shared.VERSION}"\n', "")
+
+    def setUp(self):
+        # The result must not depend on the origin of this checkout.
+        p = patch("monitor.verify_origin_remote", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _mock_git(self, responses):
         """Return a side_effect that pops from responses list on each call."""
         responses = list(responses)
@@ -325,10 +335,22 @@ class TestUpdateChecks(unittest.TestCase):
         return _cmd
 
     def test_clean_main(self):
-        responses = [(0, "main", ""), (0, "", ""), (0, "0\t0", "")]
+        responses = [(0, "main", ""), (0, "", ""), (0, "0\t0", ""), self._VERSION]
         with patch("monitor._git_cmd", side_effect=self._mock_git(responses)):
             warns = _update_checks()
         self.assertEqual(warns, [])
+
+    def test_foreign_origin_is_a_warning(self):
+        responses = [(0, "main", ""), (0, "", ""), (0, "0\t0", ""), self._VERSION]
+        with patch("monitor.verify_origin_remote", return_value="unexpected origin URL: x"), \
+             patch("monitor._git_cmd", side_effect=self._mock_git(responses)):
+            self.assertEqual(_update_checks(), ["Origin check: unexpected origin URL: x"])
+
+    def test_lower_remote_version_is_refused(self):
+        responses = [(0, "main", ""), (0, "", ""), (0, "0\t1", ""), (0, 'VERSION = "0.9.0"\n', "")]
+        with patch("monitor._git_cmd", side_effect=self._mock_git(responses)):
+            warns = _update_checks()
+        self.assertEqual(warns, [f"Remote version 0.9.0 is lower than the installed {shared.VERSION}"])
 
     def test_not_main(self):
         responses = [(0, "develop", ""), (0, "", ""), (0, "0\t0", "")]
@@ -438,10 +460,51 @@ class TestApplyUpdateAction(unittest.TestCase):
             with patch("monitor._git_cmd", return_value=_cp(0, "a" * 40)):
                 with patch("pathlib.Path.exists", return_value=True):
                     with patch("pathlib.Path.read_text", return_value="# valid python\nx = 1\n"):
-                        _apply_update_worker()
+                        _apply_update_worker("b" * 40)
 
         import monitor
         self.assertIn("complete", monitor._update_result)
+
+    def test_installs_the_commit_that_was_shown(self):
+        import monitor
+        calls = []
+
+        def git(args, timeout=15):
+            calls.append(list(args))
+            return _cp(0, "a" * 40, args=args)
+
+        with patch("monitor._update_checks", return_value=[]) as checks, \
+             patch("monitor._git_cmd", side_effect=git), \
+             patch("monitor.check_syntax_after_pull", return_value=[]):
+            _apply_update_worker("c" * 40)
+        checks.assert_called_once_with("c" * 40)
+        self.assertEqual(calls[-1], ["merge", "--ff-only", "c" * 40])
+        self.assertIn("complete", monitor._update_result)
+
+    def test_without_a_checked_commit_nothing_runs(self):
+        import monitor
+        with patch("monitor._git_cmd") as git:
+            _apply_update_worker(None)
+        git.assert_not_called()
+        self.assertIn("blocked", monitor._update_result)
+
+    def test_action_starts_one_worker_with_the_commit_of_the_check(self):
+        import monitor
+        alive = MagicMock()
+        alive.is_alive.return_value = True
+        with patch.object(monitor, "_update_thread", None), \
+             patch.dict(monitor._rls_cache, {"commit": "d" * 40}), \
+             patch("monitor.threading.Thread", return_value=alive) as thread:
+            monitor._apply_update_action()
+            monitor._apply_update_action()  # the first one still runs
+            self.assertEqual(monitor._update_result, monitor._UPDATE_RUNNING)
+            monitor._clear_update_result()  # closing the modal keeps it
+            self.assertEqual(monitor._update_result, monitor._UPDATE_RUNNING)
+            alive.is_alive.return_value = False
+            monitor._clear_update_result()
+            self.assertIsNone(monitor._update_result)
+        thread.assert_called_once()
+        self.assertEqual(thread.call_args[1]["args"], ("d" * 40,))
 
     def test_warnings_block_apply(self):
         # SEC: the worker re-runs the CLI-equivalent safety checks itself —
@@ -454,7 +517,7 @@ class TestApplyUpdateAction(unittest.TestCase):
         with patch("monitor._update_checks",
                    return_value=["Uncommitted changes in working tree"]):
             with patch("monitor._git_cmd", side_effect=_no_git):
-                _apply_update_worker()
+                _apply_update_worker("b" * 40)
         self.assertIn("Update blocked", monitor._update_result)
 
     def test_syntax_check_uses_safe_read(self):
@@ -475,14 +538,14 @@ class TestApplyUpdateAction(unittest.TestCase):
                     with patch.object(shared, "PY_FILES", ("monitor.py",)):
                         with patch.object(monitor, "_REPO_ROOT", repo_root):
                             with patch("shared.safe_read", return_value=None) as mock_safe_read:
-                                _apply_update_worker()
+                                _apply_update_worker("b" * 40)
             mock_safe_read.assert_called_once()
             self.assertIn("Runtime verification failed", monitor._update_result)
 
     def test_nonzero_rc_marks_failed_with_stderr(self):
         with patch("monitor._update_checks", return_value=[]):
             with patch("monitor._git_cmd", return_value=_cp(1, "", "conflict")):
-                _apply_update_worker()
+                _apply_update_worker("b" * 40)
 
         import monitor
         self.assertIn("failed", monitor._update_result)
@@ -607,6 +670,7 @@ class TestDefaultCheckSanitizesRemoteText(unittest.TestCase):
              patch.object(_u, "check_clean"), \
              patch.object(_u, "verify_origin_remote", return_value=None), \
              patch.object(_u, "fetch_remote"), \
+             patch.object(_u, "git_remote_commit", return_value="b" * 40), \
              patch.object(_u, "get_local_version", return_value="1.0.0"), \
              patch.object(_u, "get_remote_version",
                           return_value="1.0.1" + self.OSC_TITLE), \
@@ -678,15 +742,13 @@ class TestApplyUpdateSingletonLock(unittest.TestCase):
              patch.object(_u, "run_git") as mock_run_git, \
              patch("sys.stderr", captured_stderr):
             with self.assertRaises(SystemExit) as cm:
-                _u.apply_update()
+                _u.apply_update("b" * 40)
 
         # exit code 1 (lock contention is a hard failure)
         self.assertEqual(cm.exception.code, 1)
         # no git operations should have occurred — bail happens before tag/pull
         mock_run_git.assert_not_called()
-        # user-facing message must mention monitor.py
-        stderr_text = captured_stderr.getvalue()
-        self.assertIn("monitor.py", stderr_text)
+        self.assertIn("still running", captured_stderr.getvalue())
 
     def test_apply_update_proceeds_when_lock_acquired(self):
         # Happy path: lock acquired → apply_update proceeds and calls run_git.
@@ -705,7 +767,7 @@ class TestApplyUpdateSingletonLock(unittest.TestCase):
              patch.object(_u, "run_git", return_value=mock_git_result) as mock_run_git, \
              patch("sys.stdout", captured_stdout):
             try:
-                _u.apply_update()
+                _u.apply_update("b" * 40)
             except SystemExit:
                 pass  # may exit after git ops — that is fine for this assertion
 
@@ -758,7 +820,7 @@ class TestUpdateMainFlow(unittest.TestCase):
     were tested in isolation; the orchestration (ahead/behind/diverged ->
     exit code) was never exercised."""
 
-    def _run_main(self, behind, ahead, apply=False):
+    def _run_main(self, behind, ahead, apply=False, remote="1.0.1"):
         import io, update
         argv = ["update.py"] + (["--apply"] if apply else [])
         with patch.object(update.sys, "argv", argv), \
@@ -767,14 +829,33 @@ class TestUpdateMainFlow(unittest.TestCase):
              patch.object(update, "check_repo", lambda: None), \
              patch.object(update, "check_branch", lambda: None), \
              patch.object(update, "check_clean", lambda: None), \
+             patch.object(update, "verify_origin_remote", lambda root: None), \
              patch.object(update, "fetch_remote", lambda: None), \
+             patch.object(update, "git_remote_commit", lambda git: "b" * 40), \
              patch.object(update, "get_local_version", lambda: "1.0.0"), \
-             patch.object(update, "get_remote_version", lambda: "1.0.1"), \
-             patch.object(update, "get_ahead_behind", lambda: (behind, ahead)), \
+             patch.object(update, "get_remote_version", lambda commit: remote), \
+             patch.object(update, "get_ahead_behind", lambda commit: (behind, ahead)), \
+             patch.object(update, "get_new_commits", lambda commit: ["abc1234 fix"]), \
+             patch.object(update, "get_remote_changelog_entry", lambda version, commit: None), \
+             patch.object(update, "apply_update") as self.applied, \
              patch.object(update.sys, "stdout", io.StringIO()):
-            with self.assertRaises(SystemExit) as cm:
+            try:
                 update.main()
-        return cm.exception.code
+            except SystemExit as e:
+                return e.code
+        return None
+
+    def test_apply_installs_the_commit_the_check_showed(self):
+        self.assertIsNone(self._run_main(behind=1, ahead=0, apply=True))
+        self.applied.assert_called_once_with("b" * 40)
+
+    def test_without_apply_nothing_is_installed(self):
+        self.assertEqual(self._run_main(behind=1, ahead=0), 0)
+        self.applied.assert_not_called()
+
+    def test_lower_remote_version_is_refused(self):
+        self.assertEqual(self._run_main(behind=1, ahead=0, apply=True, remote="0.9.9"), 1)
+        self.applied.assert_not_called()
 
     def test_up_to_date_exits_zero(self):
         self.assertEqual(self._run_main(behind=0, ahead=0), 0)
@@ -829,19 +910,20 @@ class TestUpdateFailureBoundaries(unittest.TestCase):
                     with self.assertRaises(SystemExit) as raised:
                         update.main()
                     self.assertEqual(raised.exception.code, 1)
-                self.assertFalse(any(c[0] == "pull" for c in calls))
+                self.assertFalse(any(c[0] == "merge" for c in calls))
 
     def test_tui_failed_checks_never_pull(self):
         import monitor
-        for index in range(3):
+        for index in range(4):
             for bad in ((1, "", "failed"), (-2, "", "timeout")):
-                replies = [(0, "main", ""), (0, "", ""), (0, "0 1", "")]
+                replies = [(0, "main", ""), (0, "", ""), (0, "0 1", ""),
+                           (0, f'VERSION = "{shared.VERSION}"\n', "")]
                 replies[index] = bad
                 with self.subTest(index=index, bad=bad), \
                      patch.object(monitor, "_git_cmd", side_effect=[_cp(*r) for r in replies]) as git, \
                      patch.object(monitor, "verify_origin_remote", return_value=None):
-                    monitor._apply_update_worker()
-                self.assertFalse(any(c.args[0][0] == "pull" for c in git.call_args_list))
+                    monitor._apply_update_worker("b" * 40)
+                self.assertFalse(any(c.args[0][0] == "merge" for c in git.call_args_list))
                 self.assertIn("blocked", monitor._get_update_result())
 
     def test_tui_malformed_comparison_never_pulls(self):
@@ -849,10 +931,10 @@ class TestUpdateFailureBoundaries(unittest.TestCase):
         for value in ("", "nonsense", "-1 0", "0 1 2"):
             with self.subTest(value=value), \
                  patch.object(monitor, "_git_cmd", side_effect=[
-                     _cp(0, "main"), _cp(0), _cp(0, value)]) as git, \
+                     _cp(0, "main"), _cp(0), _cp(0, value), _cp(0, f'VERSION = "{shared.VERSION}"')]) as git, \
                  patch.object(monitor, "verify_origin_remote", return_value=None):
-                monitor._apply_update_worker()
-            self.assertFalse(any(c.args[0][0] == "pull" for c in git.call_args_list))
+                monitor._apply_update_worker("b" * 40)
+            self.assertFalse(any(c.args[0][0] == "merge" for c in git.call_args_list))
             self.assertIn("blocked", monitor._get_update_result())
 
     def test_cli_verification_and_pull_outcomes_release_lock(self):
@@ -860,12 +942,12 @@ class TestUpdateFailureBoundaries(unittest.TestCase):
         import subprocess
         import update
         from unittest.mock import MagicMock
-        for failure in (None, "syntax", "version", "pull", "timeout", "sha", "tag"):
+        for failure in (None, "syntax", "version", "merge", "timeout", "sha", "tag"):
             lock = MagicMock()
             output, errors, calls = io.StringIO(), io.StringIO(), []
             def git(args, **kwargs):
                 calls.append(args)
-                if failure == "timeout" and args[0] == "pull":
+                if failure == "timeout" and args[0] == "merge":
                     raise subprocess.TimeoutExpired(args, 30)
                 if args[0] == failure:
                     return subprocess.CompletedProcess(args, 1, "", "failed")
@@ -884,17 +966,17 @@ class TestUpdateFailureBoundaries(unittest.TestCase):
                  patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
                 if failure:
                     with self.assertRaises(SystemExit) as raised:
-                        update.apply_update()
+                        update.apply_update("b" * 40)
                     self.assertEqual(raised.exception.code, 1)
                     self.assertNotIn("Update complete", output.getvalue())
                 else:
-                    update.apply_update()
+                    update.apply_update("b" * 40)
                     self.assertIn("Update complete", output.getvalue())
                 lock.close.assert_called_once()
                 if failure not in ("sha", "tag"):
                     self.assertIn(self.SHA, output.getvalue() + errors.getvalue())
                 if failure in ("sha", "tag"):
-                    self.assertFalse(any(c[0] == "pull" for c in calls))
+                    self.assertFalse(any(c[0] == "merge" for c in calls))
 
 
     def test_tui_post_pull_verifies_real_runtime_files(self):
@@ -913,7 +995,7 @@ class TestUpdateFailureBoundaries(unittest.TestCase):
                          _cp(0, self.SHA), _cp(0)]), \
                      patch.object(shared, "safe_read", return_value=None) if failure == "unreadable" else \
                      patch.object(shared, "safe_read", wraps=shared.safe_read):
-                    monitor._apply_update_worker()
+                    monitor._apply_update_worker("b" * 40)
                 result = monitor._get_update_result()
                 if failure:
                     self.assertIn("failed", result)
@@ -928,7 +1010,7 @@ class TestUpdateGuardParity(unittest.TestCase):
     worker re-runs before pulling) must refuse the same repository states.
     Both share the shared.git_* queries; this pins that their rules agree."""
 
-    def _repo(self, branch="main", dirty="", counts="0 1", fail=None):
+    def _repo(self, branch="main", dirty="", counts="0 1", fail=None, version="9.9.9"):
         def git(args, **_kw):
             if fail and args[0] == fail:
                 return _cp(1, "", "failed", args=args)
@@ -936,12 +1018,14 @@ class TestUpdateGuardParity(unittest.TestCase):
                 out = branch
             elif args[:2] == ["rev-parse", "--is-inside-work-tree"]:
                 out = "true"
+            elif args[0] == "rev-parse":
+                out = "b" * 40
             elif args[0] == "status":
                 out = dirty
             elif args[0] == "rev-list":
                 out = counts
-            elif args[:2] == ["show", "origin/main:shared.py"]:
-                out = 'VERSION = "9.9.9"\n'
+            elif args == ["show", "b" * 40 + ":shared.py"]:
+                out = f'VERSION = "{version}"\n'
             else:
                 out = ""
             return _cp(0, out, args=args)
@@ -965,7 +1049,7 @@ class TestUpdateGuardParity(unittest.TestCase):
         import monitor
         with patch.object(monitor, "_git_cmd", side_effect=git), \
              patch.object(monitor, "verify_origin_remote", return_value=origin_problem):
-            return bool(monitor._update_checks())
+            return bool(monitor._update_checks("b" * 40))
 
     def test_both_front_ends_refuse_the_same_states(self):
         cases = {
@@ -980,6 +1064,7 @@ class TestUpdateGuardParity(unittest.TestCase):
             "branch check fails": ({"fail": "rev-parse"}, None, True),
             "status check fails": ({"fail": "status"}, None, True),
             "comparison fails": ({"fail": "rev-list"}, None, True),
+            "lower remote version": ({"version": "0.0.1"}, None, True),
             "foreign origin": ({}, "unexpected origin URL: x", True),
         }
         for name, (state, origin, refuses) in cases.items():

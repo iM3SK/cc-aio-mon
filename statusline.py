@@ -31,12 +31,14 @@ import sys
 import time
 from datetime import datetime
 
-from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, read_tail, is_safe_dir, atomic_write_text,
+from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, read_tail, atomic_write_text,
+                    LIMITS_SEEN_KEY, account_rate_limits, stamp_limits, purge_data_dir, is_own_dir,
+                    kill_process_tree,
                     f_tok, f_cost_value, f_cd, nonnegative_number,
                     ensure_data_dir, ensure_utf8_stdout, load_history as _shared_load_history,
                     lock_file_handle, unlock_file_handle, acquire_singleton_lock, which_abs,
                     _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_AGGREGATE_MAX, HISTORY_RATE_SAMPLES,
-                    DATA_DIR, RESERVED_SIDS, SCHEMA_VERSION, schema_readable, MIN_EPOCH,
+                    DATA_DIR, RESERVED_SIDS, SCHEMA_VERSION, schema_readable, MIN_EPOCH, SECONDS_1D,
                     strip_context_suffix, level_color, brn_color,
                     char_width,
                     read_fable_weekly, fable_display_state, FABLE_REFRESH_SEC, FABLE_SETTINGS_STEM,
@@ -140,6 +142,9 @@ def _get_terminal_width(fallback: int = 80) -> int:
 # ---------------------------------------------------------------------------
 _SEP = f" {C_DIM}\u2502{R} "  # │
 _SEP_VLEN = 3  # " │ "
+# Claude Code pads the status line; a line wider than the terminal minus this is
+# cut with "…": https://code.claude.com/docs/en/statusline#size-output-to-the-terminal
+CC_MARGIN = 4
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +203,8 @@ def seg_5hl(data, age_s=None):
     return text, sum(char_width(c) for c in _ANSI_RE.sub("", text))
 
 
-def seg_7dl(data):
+def seg_7dl(data, age_s=None):
+    """Same `age_s` rule as seg_5hl."""
     rl = as_dict(data.get("rate_limits"))
     if not rl:
         return None
@@ -210,10 +216,34 @@ def seg_7dl(data):
     now = time.time()
     if resets > 0 and resets < now:
         pct = 0
-    c = level_color(pct)
-    reset_str = f" {C_MUT}\u2192 {f_cd(resets)}{R}" if resets > now else ""
-    text = f"{C_LABEL}{B}7DL{R} {c}{pct}%{R}{reset_str}"
+    if age_s is not None and age_s > STALE_DIM_SEC:
+        lbl, c, rc, approx = C_DIM, C_DIM, C_DIM, "~"
+    else:
+        lbl, c, rc, approx = C_LABEL, level_color(pct), C_MUT, ""
+    reset_str = f" {rc}\u2192 {f_cd(resets)}{R}" if resets > now else ""
+    text = f"{lbl}{B}7DL{R} {c}{approx}{pct}%{R}{reset_str}"
     return text, sum(char_width(c) for c in _ANSI_RE.sub("", text))
+
+
+def seg_spend(data, age_s=None):
+    """Spend limit (SPL) of an organization's Claude apps gateway, from
+    `rate_limits.spend_limit`. Only such accounts have it."""
+    sl = as_dict(as_dict(data.get("rate_limits")).get("spend_limit"))
+    pct = nonnegative_number(sl.get("used_percentage"))
+    if pct is None:
+        return None
+    pct = round(pct)
+    resets = _num(sl.get("resets_at"), 0)
+    now = time.time()
+    if 0 < resets < now:
+        pct = 0
+    if age_s is not None and age_s > STALE_DIM_SEC:
+        lbl, c, rc, approx = C_DIM, C_DIM, C_DIM, "~"
+    else:
+        lbl, c, rc, approx = C_LABEL, level_color(pct), C_MUT, ""
+    reset_str = f" {rc}\u2192 {f_cd(resets)}{R}" if resets > now else ""
+    text = f"{lbl}{B}SPL{R} {c}{approx}{pct}%{R}{reset_str}"
+    return text, sum(char_width(ch) for ch in _ANSI_RE.sub("", text))
 
 
 def seg_fable(entry, now=None, ttl=None):
@@ -334,45 +364,22 @@ def _last_known_rate_limits_at(hist):
     than STALE_DIM_SEC yields to a fresher snapshot of another session — the
     limits are per account, so an idle session must not dim a value that a
     busy one has already refreshed."""
-    best_mt, best_rl = -1.0, None
+    own_rl, own_t = None, 0.0
     for entry in reversed(hist or []):
         if isinstance(entry, dict) and as_dict(entry.get("rate_limits")):
-            sv = entry.get("_schema_version")
-            if isinstance(sv, int) and sv > SCHEMA_VERSION:
+            if not schema_readable(entry):
                 continue  # written by a newer build — skip, same gate as snapshot branch
             t = _num(entry.get("t"), 0)
             if t <= 0:
                 return entry["rate_limits"], None
             if time.time() - t <= STALE_DIM_SEC:
                 return entry["rate_limits"], t
-            best_mt, best_rl = t, entry["rate_limits"]  # stale: a snapshot must beat it
+            own_rl, own_t = entry["rate_limits"], t  # stale: a snapshot must beat it
             break
-    try:
-        if is_safe_dir(DATA_DIR):
-            for f in DATA_DIR.glob("*.json"):
-                if f.stem in RESERVED_SIDS or not _SID_RE.match(f.stem):
-                    continue
-                try:
-                    mt = f.stat().st_mtime
-                    if mt <= best_mt:
-                        continue  # cannot beat current best — skip the read
-                    raw = safe_read(f, MAX_FILE_SIZE)
-                    if raw is None:
-                        continue
-                    d = json_object(raw)
-                except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-                    continue
-                if not isinstance(d, dict):
-                    continue
-                sv = d.get("_schema_version")
-                if isinstance(sv, int) and sv > SCHEMA_VERSION:
-                    continue  # newer-build snapshot — same gate as monitor.load_state
-                rl = as_dict(d.get("rate_limits"))
-                if rl:
-                    best_mt, best_rl = mt, rl
-    except OSError:
-        pass
-    return best_rl, (best_mt if best_rl is not None else None)
+    rl, seen_at = account_rate_limits(DATA_DIR)
+    if rl is None or (own_rl is not None and (seen_at or 0.0) <= own_t):
+        return own_rl, (own_t if own_rl is not None else None)
+    return rl, seen_at
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +396,8 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
     BRN and CST but before CCH: the project names the session, the limits come
     after it in importance. EFF sits right after the model and goes after BRN
     and CST but before PRJ: a setting of the session matters less than the
-    project the user switched on. Every other segment keeps the historic
+    project the user switched on. SPL exists only behind a gateway with a spend
+    limit and stays longer than 7DL. Every other segment keeps the historic
     drop-from-the-right order.
     """
     sv = _SEP_VLEN
@@ -403,7 +411,8 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
         (5, seg_cache(data)),
         (2, seg_5hl(data, rl_age)),
         (4, seg_fable(fable)),
-        (3, seg_7dl(data)),
+        (3, seg_7dl(data, rl_age)),
+        (2.5, seg_spend(data, rl_age)),
         (6, seg_cost(data)),
         (7, seg_brn(brn)),
     ] if s is not None]
@@ -441,27 +450,6 @@ def _maybe_refresh_fable(entry, ttl=None, now=None):
     if not entry:
         return False
     return spawn_usage_refresh(DATA_DIR, _num(entry.get("age_s"), 0), ttl, now)
-
-
-def _kill_tree(proc):
-    """Kill the refresher's `claude` child and everything it started."""
-    try:
-        if _IS_WIN:
-            # Full path: a bare "taskkill" is also looked up in the current directory.
-            taskkill = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows",
-                                    "System32", "taskkill.exe")
-            subprocess.run([taskkill, "/PID", str(proc.pid), "/T", "/F"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=10,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        else:
-            os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
 
 
 def run_fable_refresh(ttl=None):
@@ -511,7 +499,7 @@ def run_fable_refresh(ttl=None):
         try:
             proc.communicate(input=req, timeout=FABLE_REFRESH_TIMEOUT)
         except (subprocess.SubprocessError, OSError) as exc:
-            _kill_tree(proc)
+            kill_process_tree(proc)
             try:
                 proc.communicate(timeout=5)
             except (subprocess.SubprocessError, OSError):
@@ -556,7 +544,8 @@ def main():
         raw_bytes = sys.stdin.buffer.read(MAX_FILE_SIZE)
         if not raw_bytes.strip():
             return
-        raw = raw_bytes.decode("utf-8", errors="replace")
+        # Windows PowerShell 5.1 can put one or two BOMs before what it pipes in.
+        raw = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
         data = json_object(raw)
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError, RecursionError):
         return
@@ -574,17 +563,21 @@ def main():
 
     # CC emits rate_limits only intermittently; when this event lacks them, show
     # the last known value (the dashboard does the same) so the 5HL/7DL segments
-    # don't blink out between updates. Display-only — the snapshot/history written
-    # below keep just what CC actually sent (no synthetic rate_limits leak into IPC).
-    display, rl_age = data, None
-    if not as_dict(data.get("rate_limits")):
+    # don't blink out between updates. An event that has them may still carry old
+    # ones (a redraw of an idle session): another session's newer numbers win.
+    # Display-only — the snapshot/history written below keep just what CC
+    # actually sent (no synthetic rate_limits leak into IPC).
+    now = time.time()
+    seen = stamp_limits(data.get("rate_limits"), _limits_seen(sid), now)
+    if as_dict(data.get("rate_limits")):
+        rl, seen_at = account_rate_limits(DATA_DIR, now, own=(data["rate_limits"], seen), skip_sid=str(sid))
+    else:
         rl, seen_at = _last_known_rate_limits_at(hist)
-        if rl:
-            display = {**data, "rate_limits": rl}
-            rl_age = max(0.0, time.time() - seen_at) if seen_at is not None else None
+    display = {**data, "rate_limits": rl} if rl else data
+    rl_age = max(0.0, now - seen_at) if rl and seen_at is not None else None
 
     fable = read_fable_weekly()
-    cols = _get_terminal_width(fallback=120)
+    cols = max(1, _get_terminal_width(fallback=120) - CC_MARGIN)
     line = build_line(display, cols, brn=brn, fable=fable, rl_age=rl_age,
                       project=project_for(data))
     if line:
@@ -598,10 +591,20 @@ def main():
             pass
 
     # Feed data to TUI monitor
-    write_shared_state(data)
+    write_shared_state(data, seen)
 
-    # After the line is out: refresh the Fable usage cache when it is old
+    # After the line is out: refresh the Fable usage cache when it is old, and
+    # once a day clear what dead sessions left behind
     _maybe_refresh_fable(fable)
+    purge_data_dir(DATA_DIR, every=SECONDS_1D)
+
+
+def _limits_seen(sid) -> dict:
+    """stamp_limits() result stored with this session's last snapshot."""
+    if not is_own_dir(DATA_DIR):
+        return {}
+    snap = json_object(safe_read(DATA_DIR / f"{sid}.json", MAX_FILE_SIZE))
+    return as_dict(as_dict(snap).get(LIMITS_SEEN_KEY))
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +626,7 @@ def _load_history_for_rates(sid, n=HISTORY_RATE_SAMPLES):
     return _shared_load_history(sid, n, data_dir=DATA_DIR)
 
 
-def write_shared_state(data: dict):
+def write_shared_state(data: dict, limits_seen=None):
     if not isinstance(data, dict):
         return
     sid = str(data.get("session_id") or "default")
@@ -638,9 +641,10 @@ def write_shared_state(data: dict):
     # Serialize once — same rules for snapshot and history (avoid TypeError mid-write).
     # _schema_version tags the file-IPC contract: monitor.load_state() gates on
     # it (newer-than-known snapshots degrade to None); older/untagged snapshots
-    # already on disk after a `git pull` are tolerated (treated as v0 = pre-tag).
+    # already on disk after an update are tolerated (treated as v0 = pre-tag).
     try:
-        snapshot = json.dumps({**data, "_schema_version": SCHEMA_VERSION})
+        extra = {LIMITS_SEEN_KEY: limits_seen} if limits_seen else {}
+        snapshot = json.dumps({**data, **extra, "_schema_version": SCHEMA_VERSION})
         entry = json.dumps({**data, "_schema_version": SCHEMA_VERSION, "t": time.time()})
     except (TypeError, ValueError, RecursionError):
         return
@@ -658,9 +662,8 @@ def write_shared_state(data: dict):
     # statusline append landing between the trim's read and its atomic
     # replace would be silently lost. Lock failure degrades to the old
     # unlocked best-effort behaviour.
-    # NOTE: the sidecar lock serializes only statusline<->statusline writers
-    # (append vs trim). It does NOT cover the monitor read-path; that is
-    # handled separately by shared.load_history (atomic line-oriented reads).
+    # shared.load_history takes the same lock for its read, but waits only
+    # LOCK_READ_WAIT for it.
     hist = base / f"{sid}.jsonl"
     try:
         with open(hist.with_name(hist.name + ".lock"), "a", encoding="utf-8") as lf:

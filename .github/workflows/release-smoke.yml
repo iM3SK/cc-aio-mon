@@ -1,7 +1,7 @@
 name: Release Smoke (self-update E2E)
 
 # End-to-end smoke test for the self-update happy path (CI-H-1). Self-update is
-# commit-driven: update.py / monitor.py run `git pull --ff-only origin main` and
+# commit-driven: update.py / monitor.py fast-forward to `origin/main` and
 # read the version from `origin/main:shared.py`, so users pull whatever lands on
 # main HEAD. This job simulates a real release-to-release update: it rewinds the
 # checkout to the PREVIOUS tag (an "outdated install"), then runs the actual
@@ -63,12 +63,14 @@ jobs:
         run: |
           # Non-apply mode exits 0 whether up-to-date or behind; assert it ran
           # cleanly and reported a remote version.
+          set -o pipefail  # without it `tee` hides a failed update.py
           python update.py | tee check.out
           grep -q "Latest:" check.out
 
-      - name: Apply self-update (git pull --ff-only + syntax check)
+      - name: Apply self-update (fast-forward + syntax check)
         if: steps.prev.outputs.skip != 'true'
         run: |
+          set -o pipefail
           python update.py --apply | tee apply.out
           grep -q "Update complete." apply.out
           grep -q "Syntax check passed" apply.out

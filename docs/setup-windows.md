@@ -3,7 +3,7 @@
 ## Requirements
 
 - **Python 3.8+** with Python Launcher (`py`) — [python.org](https://www.python.org/downloads/) or `winget install Python.Python.3.12`
-- **Windows Terminal** — required for truecolor ANSI support; [install from Microsoft Store](https://aka.ms/terminal) or `winget install Microsoft.WindowsTerminal`
+- **Windows Terminal** — recommended (truecolor ANSI support); [install from Microsoft Store](https://aka.ms/terminal) or `winget install Microsoft.WindowsTerminal`
 - **Claude Code CLI** with statusline support
 - **Git** — `winget install Git.Git` if missing
 
@@ -57,7 +57,7 @@ The statusline runs only in Claude Code in a terminal. Sessions in the Claude de
 
 ## Step 4 — Launch the dashboard
 
-Open a **new Windows Terminal window** (required for ANSI support):
+Open a **new Windows Terminal window**:
 
 ```powershell
 py "$env:USERPROFILE\.cc-aio-mon\monitor.py"
@@ -90,10 +90,10 @@ To update to the latest version:
 ```powershell
 cd "$env:USERPROFILE\.cc-aio-mon"
 py update.py                  # check only
-py update.py --apply          # check + apply
+py update.py --apply          # check + apply (quit the monitor first)
 ```
 
-Restart Claude Code after updating. See [README — Updating](../README.md#updating) for full details.
+Quit the monitor before `--apply` (the update refuses to run next to it) and start it again afterwards. Claude Code does not need a restart. See [README — Updating](../README.md#updating) for full details.
 
 ## Troubleshooting
 
@@ -112,8 +112,9 @@ Restart Claude Code after updating. See [README — Updating](../README.md#updat
 - Test statusline directly (run from any directory): `'{"context_window": {"used_percentage": 42}}' | py "$env:USERPROFILE\.cc-aio-mon\statusline.py"`
 
 **Garbled output or missing colors**
-- Use Windows Terminal — cmd.exe and classic PowerShell console do not support truecolor.
-- Test color support: `py -c "print('\033[32mGREEN\033[0m')"`
+- Windows Terminal is recommended. The classic console window (cmd.exe, PowerShell) shows truecolor too since Windows 10 version 1703; older builds do not.
+- Test color support: `py -c "print('\033[38;2;163;190;140mGREEN\033[0m')"` prints a soft green word.
+- On a light background set `CC_AIO_MON_THEME=light`.
 
 **Diacritics show as `Ĺĺ` / `ĂĄ` / `Ăľ` mojibake**
 - `monitor.py` already switches the console output code page to UTF-8 (CP 65001) on startup and restores it on exit. If you still see mojibake, you are likely either (a) on a Windows version that does not honour `SetConsoleOutputCP` from Python (rare), or (b) viewing the screen of a `monitor.py` instance started **before** v1.12.1 — quit (`q`) and relaunch.
@@ -142,15 +143,18 @@ if (-not (Test-Path -LiteralPath $s)) { New-Item -Path $s -ItemType File -Value 
 The Anthropic Pulse worker (`p` in the dashboard) performs unauthenticated HTTPS requests every 30 s to:
 
 - `status.claude.com` — public status JSON
-- `api.anthropic.com` — liveness probe (expects 401/405)
+- `api.anthropic.com` — liveness probe (expects 401/405; a 5xx answer counts as a failure)
 
-No credentials, no user data, no request body is sent. If you are behind a restrictive firewall, disable the worker with `CC_AIO_MON_NO_PULSE=1`. The hourly release check (`git fetch` from GitHub) has its own switch; for zero outbound traffic, disable both:
+No credentials, no user data, no request body is sent. If you are behind a restrictive firewall, disable the worker with `CC_AIO_MON_NO_PULSE=1`. Two more things use the network, each with its own switch: the hourly release check (`git fetch` from GitHub) and the usage refresher, which starts your own `claude` command (it contacts Anthropic with your login) for the FBL row and the limits of desktop app sessions. For zero outbound traffic, disable all three:
 
 ```powershell
 $env:CC_AIO_MON_NO_PULSE = "1"
 $env:CC_AIO_MON_NO_UPDATE_CHECK = "1"
+$env:CC_AIO_MON_FABLE_REFRESH_SEC = "0"
 py monitor.py
 ```
+
+The statusline starts the refresher too: add `"CC_AIO_MON_FABLE_REFRESH_SEC": "0"` to the `env` block of Claude Code's `settings.json`.
 
 ## CI status
 

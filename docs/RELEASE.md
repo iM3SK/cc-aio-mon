@@ -10,7 +10,7 @@ See also: [ARCHITECTURE.md](ARCHITECTURE.md) for module overview, [FILE-IPC-CONT
 
 ## 1. SemVer policy
 
-**MAJOR** — bump when existing installs break on `git pull --ff-only`:
+**MAJOR** — bump when existing installs break on an update:
 
 - Removing or renaming a statusLine config path that Claude Code reads.
 - Changing the public Python import API (functions/classes that external code
@@ -36,7 +36,7 @@ syntax-check read in update worker); v1.10.6 (release-check worker reading
 from wrong file, null-payload dashboard crash).
 
 > When in doubt, bump higher. Users prefer over-versioning to a surprise
-> breakage on `git pull`.
+> breakage on an update.
 
 ---
 
@@ -62,7 +62,7 @@ Work through these in order before creating any tag.
   python3 tests.py     # macOS / Linux
   ```
   `tests.py` is a thin wrapper that runs `unittest discover tests/`
-  (`tests.py:main()`). Current baseline: **1133 tests** (after v1.21.5; platform
+  (`tests.py:main()`). Current baseline: **1252 tests** (after v1.22.0; platform
   skips vary). The new release's count must be >= this number unless tests were
   intentionally removed (document the removal in CHANGELOG).
 
@@ -183,14 +183,14 @@ headers, bullet list under each, blank line, trailing test count line.
   py tests.py
   ```
   All tests must pass. The `tests/` package has one test module per source
-  file except `transcripts.py`, whose tests live in `test_monitor.py`
-  (`test_statusline.py`, `test_monitor.py`, `test_shared.py`,
-  `test_pulse.py`, `test_update.py`). The `tests.py` wrapper runs all of
+  file (`test_statusline.py`, `test_monitor.py`, `test_transcripts.py`,
+  `test_shared.py`, `test_pulse.py`, `test_update.py`) and `test_main_loop.py`
+  for the monitor's keys, terminal and main loop. The `tests.py` wrapper runs all of
   them via `unittest discover`.
 
 - [ ] **Syntax check covers all six modules.**
-  `shared.PY_FILES` (`shared.py`) lists every file the post-pull syntax
-  check verifies:
+  `shared.PY_FILES` (`shared.py`) lists every file the syntax check after
+  an update verifies:
   ```python
   PY_FILES = ("monitor.py", "statusline.py", "shared.py", "pulse.py", "update.py", "transcripts.py")
   ```
@@ -238,42 +238,59 @@ is still fine — it just trivially satisfies the gate. The example below shows 
 standalone shape; for a combined PR, stage your code changes alongside
 `CHANGELOG.md` + `shared.py` in step 1.
 
+`scripts/release.sh X.Y.Z` checks the working tree and prints the two blocks
+below with the version filled in. Paste each block whole: the parentheses run it
+in a subshell, where the first failed command stops everything after it.
+
 ```bash
-# 1. Branch and commit. Combined PR: add your code changes too. Standalone
-#    release: CHANGELOG + shared.py version bump only (as shown).
-git switch -c release/vX.Y.Z
+# 1. Branch, commit, push, PR. Combined PR: add your code changes too.
+#    Standalone release: CHANGELOG + shared.py version bump only (as shown).
+(
+set -euo pipefail
+V=X.Y.Z
+git switch -c "release/v$V"
 git add CHANGELOG.md shared.py
-git commit -m "chore(release): bump to vX.Y.Z"
-
-# 2. Push the branch and open a PR against main
-git push origin release/vX.Y.Z
+git commit -m "chore(release): bump to v$V"
+git push origin "release/v$V"
 gh pr create --fill --base main
+)
+```
 
-# 3. Once the PR checks are green, squash-merge — this lands the version bump
-#    on main HEAD, which is what self-update reads. NOTE: release-smoke is NOT a
-#    PR check; it triggers on push to main, so it can only run AFTER this merge.
-gh pr merge --squash --delete-branch
+```bash
+# 2. Once the PR checks are green: merge, wait for release-smoke, tag.
+(
+set -euo pipefail
+V=X.Y.Z
+SUMMARY=""  # one line, from the CHANGELOG entry
+: "${SUMMARY:?fill in the one-line summary first}"
 
-# 4. Wait for release-smoke to pass on main BEFORE tagging — it runs the real
-#    update.py --apply path from the previous tag (the pre-tag self-update gate).
-#    Select the run by the merge commit (a fresh push run can take a moment to
-#    register) and let --exit-status turn a failed run into a non-zero exit.
-SHA=$(gh pr view release/vX.Y.Z --json mergeCommit --jq '.mergeCommit.oid // empty')
-[ -n "$SHA" ] || { echo "The release PR is not merged; do not tag"; false; }
+# Squash-merge: this lands the version bump on main HEAD, which is what
+# self-update reads. Failed or unfinished checks stop here.
+gh pr checks "release/v$V"
+gh pr merge "release/v$V" --squash --delete-branch
+SHA=$(gh pr view "release/v$V" --json mergeCommit --jq '.mergeCommit.oid // empty')
+[ -n "$SHA" ] || { echo "The release PR is not merged; do not tag"; exit 1; }
+
+# release-smoke runs on main only, so after the merge: it installs this commit
+# over the previous tag with the real update.py --apply. The run is selected by
+# the merge commit; a fresh one can take a moment to register.
 RUN=
 for _ in $(seq 30); do
   RUN=$(gh run list --workflow=release-smoke.yml --commit "$SHA" --json databaseId --jq '.[0].databaseId // empty')
   [ -n "$RUN" ] && break
   sleep 10
 done
-if [ -n "$RUN" ]; then gh run watch "$RUN" --exit-status; else echo "No release-smoke run for $SHA after 5 minutes"; false; fi
+[ -n "$RUN" ] || { echo "No release-smoke run for $SHA after 5 minutes"; exit 1; }
+gh run watch "$RUN" --exit-status
 
-# 5. Sync local main to the merge commit, THEN tag it (after it is on main)
-git switch main && git pull --ff-only origin main
-git tag -s vX.Y.Z -m "vX.Y.Z — <one-line summary from CHANGELOG>"
-
-# 6. Push the tag separately
-git push origin vX.Y.Z
+# Tag the commit release-smoke has passed, not whatever is checked out.
+git fetch origin main
+git merge-base --is-ancestor "$SHA" origin/main
+git show "$SHA:shared.py" | grep "^VERSION = \"$V\"" >/dev/null
+git tag -s "v$V" -m "v$V — $SUMMARY" "$SHA"
+git tag -v "v$V"
+git push origin "v$V"
+)
 ```
 
 **Why this order:** `update.py:get_remote_version()` reads
@@ -314,27 +331,27 @@ following are true after your push:
 
 | What the code checks | Where it reads | Failure mode if wrong |
 |---|---|---|
-| Remote VERSION string | `git show origin/main:shared.py` → `VERSION_RE` (`shared.py`) | Reports `error` in release indicator; `RuntimeError: VERSION constant not found in remote shared.py` on `--apply` |
-| Remote CHANGELOG entry | `git show origin/main:CHANGELOG.md` → `extract_changelog_entry(text, version, max_lines=None)` (`shared.py`) | A missing entry is allowed; a failed Git read stops the CLI update. The TUI preview is advisory |
-| `git pull --ff-only` succeeds | Requires `main` is linear (no force-push, no rebase of published history) | `git pull` exits non-zero; user is left on old version with the rollback tag as recovery point |
-| Post-pull syntax check passes | `shared.check_syntax_after_pull(repo_root)` iterates `PY_FILES` (`shared.py`) | CLI exits 1; TUI reports failure with the verified recovery commit. Missing and unreadable files also fail verification |
+| Remote VERSION string | `git show <commit>:shared.py`, `<commit>` = `origin/main` after the fetch, → `VERSION_RE` (`shared.py`) | Reports `error` in release indicator; a lower version than the installed one is refused; `RuntimeError: VERSION constant not found in remote shared.py` on `--apply` |
+| Remote CHANGELOG entry | `git show <commit>:CHANGELOG.md` → `extract_changelog_entry(text, version, max_lines=None)` (`shared.py`) | A missing entry is allowed; a failed Git read stops the CLI update. The TUI preview is advisory |
+| `git merge --ff-only <commit>` succeeds | Requires `main` is linear (no force-push, no rebase of published history) | git exits non-zero; user is left on old version with the rollback tag as recovery point |
+| Syntax check after the update passes | `shared.check_syntax_after_pull(repo_root)` iterates `PY_FILES` (`shared.py`) | CLI exits 1; TUI reports failure with the verified recovery commit. Missing and unreadable files also fail verification |
 
-**Critical constraint:** `git pull --ff-only` requires that the user's local
-`main` is an ancestor of `origin/main` (the pull is a fast-forward). If you ever rebase or
-force-push `main` after users have pulled, `git pull --ff-only` will fail with
-`fatal: Not possible to fast-forward, aborting` for every existing install.
+**Critical constraint:** the fast-forward requires that the user's local
+`main` is an ancestor of `origin/main`. If you ever rebase or
+force-push `main` after users have updated, the update stops with
+`Local has diverged from origin/main` for every existing install.
 There is no recovery path short of users manually running `git reset --hard
 origin/main` (which discards any local changes). Do not rewrite published
 history on `main`.
 
-Both updater paths capture and validate the original commit before pulling.
-Git safety-check failures, timeouts and invalid comparison output block the pull.
+Both updater paths capture and validate the original commit first.
+Git safety-check failures, timeouts and invalid comparison output block the update.
 The CLI requires its recovery tag to be created successfully and closes the
 singleton lock on every outcome. Neither updater performs an automatic reset.
 
 **The syntax check covers exactly the six files in `PY_FILES`.** If you add
 a new `.py` module to the project, add it to `PY_FILES` in `shared.py` so
-post-pull checks catch syntax errors in it.
+the check after an update catches syntax errors in it.
 
 **Blast radius — there is no staged rollout (by design).** Self-update is
 trunk-based: every commit that lands on `main` reaches *all* auto-updating
@@ -347,11 +364,11 @@ complicate the update path for a marginal cohort. The accepted mitigations are:
   `update.py --apply` path from the previous tag on every push to `main` that
   changes a `.py` file or the workflow itself (`paths` filter; a release always
   qualifies because it bumps `shared.py`). It triggers *after* the merge (not on the PR), so the merge precedes the smoke
-  run; wait for it to pass before tagging (Section 5, step 4). A broken
+  run; wait for it to pass before tagging (Section 5, block 2). A broken
   self-update is caught here before the release is tagged and announced.
-- **Per-user rollback:** `update.py --apply` writes a `pre-update-*` tag before
-  pulling (see Section 7), so any user can revert in one command.
-- **Fast-forward-only safety:** `git pull --ff-only` refuses to apply a
+- **Per-user rollback:** `update.py --apply` writes a `pre-update-*` tag
+  first (see Section 7), so any user can revert in one command.
+- **Fast-forward-only safety:** `git merge --ff-only` refuses to apply a
   non-linear update rather than corrupting a working tree.
 
 If the project ever grows beyond a single maintainer or adds higher-risk
@@ -364,7 +381,7 @@ self-modifying paths, revisit this with a `next`-branch soak step before the
 
 `update.py --apply` automatically creates a local rollback tag on the user's
 machine (`pre-update-YYYYMMDD-HHMMSS`, in `update.py:apply_update()`) before
-running `git pull`. Users can recover with:
+the fast-forward. Users can recover with:
 
 ```bash
 git reset --hard pre-update-20260522-143000
