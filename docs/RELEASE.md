@@ -62,7 +62,7 @@ Work through these in order before creating any tag.
   python3 tests.py     # macOS / Linux
   ```
   `tests.py` is a thin wrapper that runs `unittest discover tests/`
-  (`tests.py:main()`). Current baseline: **1252 tests** (after v1.22.0; platform
+  (`tests.py:main()`). Current baseline: **1259 tests** (after v1.22.0; platform
   skips vary). The new release's count must be >= this number unless tests were
   intentionally removed (document the removal in CHANGELOG).
 
@@ -239,8 +239,10 @@ standalone shape; for a combined PR, stage your code changes alongside
 `CHANGELOG.md` + `shared.py` in step 1.
 
 `scripts/release.sh X.Y.Z` checks the working tree and prints the two blocks
-below with the version filled in. Paste each block whole: the parentheses run it
-in a subshell, where the first failed command stops everything after it.
+below with the version filled in. Paste each block whole into bash (in zsh, the
+macOS default, start `bash` first: zsh does not accept the comments). The
+parentheses run it in a subshell, where the first failed command stops everything
+after it.
 
 ```bash
 # 1. Branch, commit, push, PR. Combined PR: add your code changes too.

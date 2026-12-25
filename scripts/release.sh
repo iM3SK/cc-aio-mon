@@ -102,7 +102,7 @@ fi
 # The two blocks live in docs/RELEASE.md Section 5 only; print them for $VERSION.
 printf '\nAll pre-flight checks passed for v%s.\n\n' "$VERSION"
 printf 'main is branch-protected, so the release lands via PR (docs/RELEASE.md Section 5).\n'
-printf 'Paste each block whole; its first failed command stops the rest of it.\n\n'
+printf 'Paste each block whole into bash; its first failed command stops the rest of it.\n\n'
 awk '/^# [12]\. / { on = 1 }  on { print }  /^\)$/ { if (on) print ""; on = 0 }' docs/RELEASE.md \
     | sed "s/X\.Y\.Z/$VERSION/g"
 printf 'Then complete the Section 8 post-release checks.\n'

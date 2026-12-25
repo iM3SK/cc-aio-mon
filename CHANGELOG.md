@@ -17,23 +17,25 @@
 - **A forked session counts its copied requests once** in token stats, TDY and WEK.
 - **WSR and WFR count Claude Code's own searches and fetches.** They showed only
   server-side ones.
-- **Burn rate over time covers the whole session** and names the time span of
-  each third.
+- **Burn rate over time covers all kept readings of the session** and names
+  their time span.
 - **Last 7 and 30 days are whole calendar days** in token stats.
 
 **Dashboard:**
 - **A low window hides the least important rows first.** The session cost stays
   and the footer says how many rows are hidden.
+- **Token stats bars start in the same column** when Fable is among the models.
 - **Agents show whether they work.** One in a long tool call stays active, one
   that has answered is finished. With more than 256 agents the newest are read
   and the number of older ones is shown.
 - **5HL and 7DL take the newest numbers of all sessions.** A redraw of an idle
   session no longer passes its old limits off as new, also in the statusline.
+  Each window turns dim by its own age, 7DL and SPL included.
 - **BRN and CTR tell zero from unknown,** and TDY and WEK show `n/a` after a
   failed read.
 - **`r` and the session picker react at once,** and Esc closes a modal without
   another key.
-- **Token counts just below a million** read `1.0M`, not `1000.0k`.
+- **Token counts just below a million** read `1M`, not `1000.0k`.
 - **A crash leaves the full-screen view first,** so the error and the path of the
   crash log stay readable.
 - **The statusline keeps the 4 columns Claude Code reserves.**
@@ -69,7 +71,7 @@
 - README, setup guides, security policy and the file contract match the program.
   Turning off all network traffic also needs `CC_AIO_MON_FABLE_REFRESH_SEC=0`.
 
-**Tests:** 1252 passing (+119).
+**Tests:** 1259 passing (+126).
 
 ## v1.21.5 — 2026-12-25
 

@@ -113,8 +113,9 @@ class TestSegModel(unittest.TestCase):
         self.assertIn("Opus 4", plain)
 
     def test_empty_model(self):
-        text, vl = seg_model({"model": {}})
-        self.assertEqual(vl, 0)
+        self.assertIsNone(seg_model({"model": {}}))
+        line = _ANSI_RE.sub("", build_line({"model": {}, "context_window": {"used_percentage": 42}}, 200))
+        self.assertTrue(line.startswith("CTX 42%"), line)
 
 
 class TestSegCtx(unittest.TestCase):
@@ -520,7 +521,7 @@ class TestLastKnownRateLimits(unittest.TestCase):
             with patch.object(statusline, "DATA_DIR", d):
                 rl, t = _last_known_rate_limits_at([])
         self.assertEqual(rl, {"seven_day": {"used_percentage": 5}})
-        self.assertEqual(t, 1_700_000_100)
+        self.assertEqual(t, {"seven_day": 1_700_000_100})
 
     def _hist_and_snapshot(self, hist_age, snap_age):
         import json, tempfile, pathlib, statusline
@@ -1895,6 +1896,18 @@ class TestMainPipeline(unittest.TestCase):
         self.assertEqual(after["rate_limits"], self.rl(10))
         self.assertAlmostEqual(after["_limits_seen"]["five_hour"]["at"], seen["at"] - 3600, delta=1)
         self.assertIn("5HL 11%", _ANSI_RE.sub("", self.run_main(rate_limits=self.rl(11))))
+
+    def test_old_window_of_another_session_does_not_dim_new_numbers(self):
+        old = time.time() - 36000
+        self.run_main(rate_limits=self.rl(21))
+        path = self.dir / "s2.json"
+        for other in ("seven_day", "spend_limit", "unknown_window"):
+            path.write_text(json.dumps({"rate_limits": {other: {"used_percentage": 80, "resets_at": 0}}}),
+                            encoding="utf-8")
+            os.utime(path, (old, old))
+            line = _ANSI_RE.sub("", self.run_main(rate_limits=self.rl(22)))
+            self.assertIn("5HL 22%", line)
+            self.assertNotIn("80%", line)
 
     def test_stamp_stays_out_of_the_history(self):
         self.run_main(rate_limits=self.rl(10))

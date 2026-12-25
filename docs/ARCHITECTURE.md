@@ -314,7 +314,9 @@ on Windows, calls `SetConsoleMode` with the `ENABLE_VIRTUAL_TERMINAL_PROCESSING`
 flag. On Unix, no action needed.
 
 **Suspend** (`monitor._suspend`): on Unix, `Ctrl+Z` leaves the alternate screen and
-restores the terminal before the process stops; `fg` sets both up again.
+restores the terminal before the process stops; `fg` sets both up again. The signal
+handler only leaves a note for the main loop, because the signal can arrive inside a
+write to the terminal.
 
 **Keyboard input** (`monitor.poll_key`): on Windows, uses `msvcrt.kbhit` +
 `msvcrt.getch`. On Unix, puts the terminal in cbreak mode via `termios` +

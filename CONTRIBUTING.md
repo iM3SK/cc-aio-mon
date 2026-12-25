@@ -26,7 +26,7 @@
    `unittest discover tests/`, so the `py tests.py` invocation continues to work
    unchanged.
 
-   **Baseline: 1252 tests (skip count is platform-dependent — on a standard Linux/macOS box with git only the Windows-only path case-folding test skips; more skip on Windows or where git/symlinks/SIGPIPE are unavailable).**
+   **Baseline: 1259 tests (skip count is platform-dependent — on a standard Linux/macOS box with git only the Windows-only path case-folding test skips; more skip on Windows or where git/symlinks/SIGPIPE are unavailable).**
    Contributions must not reduce the test count without explanation. If you add
    tests, put them in the file that matches the module under test — helpers go in
    `test_shared.py`, rendering in `test_monitor.py`, and so on. Tests run with their own

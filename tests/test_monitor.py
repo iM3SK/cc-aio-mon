@@ -241,6 +241,15 @@ class TestAuditRemediation20261114(unittest.TestCase):
         self.assertNotIn("old)", _ANSI_RE.sub("", self._rst_after(buf, "5HL")))
         self.assertIn(C_GRN, line)
 
+    def test_each_window_dims_by_its_own_age(self):
+        d = _full_data()
+        now = time.time()
+        buf = self._frame(d, rate_limits=d["rate_limits"],
+                          rate_limits_mtime={"five_hour": now, "seven_day": now - 7200})
+        self.assertIn(C_GRN, self._rl_line(buf, "5HL"))
+        self.assertNotIn("old)", _ANSI_RE.sub("", self._rst_after(buf, "5HL")))
+        self.assertIn("(~2h old)", _ANSI_RE.sub("", self._rst_after(buf, "7DL")))
+
     def test_rate_limits_mtime_follows_scan(self):
         with tempfile.TemporaryDirectory() as td:
             p = pathlib.Path(td) / "abc-1.json"
@@ -252,7 +261,7 @@ class TestAuditRemediation20261114(unittest.TestCase):
                 monitor._rl_last_good.update({"rl": None, "mt": None})
                 with patch.object(monitor, "DATA_DIR", pathlib.Path(td)):
                     monitor.cached_freshest_rate_limits(None, ttl=0)
-                self.assertAlmostEqual(time.time() - monitor.cached_rate_limits_mtime(), 7200, delta=5)
+                self.assertAlmostEqual(time.time() - monitor.cached_rate_limits_mtime()["five_hour"], 7200, delta=5)
             finally:
                 monitor._rl_fresh_cache.clear(); monitor._rl_fresh_cache.update(orig[0])
                 monitor._rl_last_good.clear(); monitor._rl_last_good.update(orig[1])
@@ -1548,6 +1557,18 @@ class TestRenderStats(unittest.TestCase):
         self.assertIn("FBL 5.1", plain)
         self.assertNotIn("CLA", plain)
         self.assertIn("INP: 123 OUT: 456 CLS: 1", plain)
+
+    def test_model_bars_start_in_the_same_column(self):
+        import json
+        lines = [json.dumps({
+            "type": "assistant", "timestamp": "2026-09-29T10:00:00Z",
+            "message": {"id": model, "model": model, "usage": {"input_tokens": 9, "output_tokens": 9}},
+        }) for model in ("claude-fable-5-1", "claude-opus-5-6", "claude-haiku-5-5")]
+        _write_session(self.tmpdir, "proj1", "sess1", lines)
+        scan_transcript_stats("all", ttl=0)
+        rows = [_ANSI_RE.sub("", line) for line in render_stats(80, 40, "all")]
+        starts = [row.index("[") for row in rows if row.startswith(("FBL ", "OP ", "HA "))]
+        self.assertEqual(starts, [8, 8, 8])
 
     def test_period_labels(self):
         buf_all = render_stats(80, 24, "all")
@@ -6037,9 +6058,16 @@ class TestDesktopSessions(unittest.TestCase):
                 "fetched_at": 1_000_000.0, "age_s": 60.0}
         cli = {"five_hour": {"used_percentage": 5, "resets_at": 0}}
         with patch.object(monitor, "read_account_limits", return_value=acct):
-            self.assertEqual(monitor._desktop_limits(None, None), (acct["rate_limits"], 1_000_000.0))
-            self.assertEqual(monitor._desktop_limits(cli, 999_999.0), (acct["rate_limits"], 1_000_000.0))
-            self.assertEqual(monitor._desktop_limits(cli, 1_000_001.0), (cli, 1_000_001.0))
+            week, at = acct["rate_limits"], 1_000_000.0
+            self.assertEqual(monitor._desktop_limits(None, None), (week, {"seven_day": at}))
+            # The cache lacks 5HL: it stays unless it is much older.
+            self.assertEqual(monitor._desktop_limits(cli, {"five_hour": at - 60}),
+                             ({**cli, **week}, {"five_hour": at - 60, "seven_day": at}))
+            self.assertEqual(monitor._desktop_limits(cli, {"five_hour": at - 7200}), (week, {"seven_day": at}))
+            # Both know 7DL: the newer one.
+            both = {"seven_day": {"used_percentage": 30, "resets_at": 0}}
+            self.assertEqual(monitor._desktop_limits(both, {"seven_day": at - 1}), (week, {"seven_day": at}))
+            self.assertEqual(monitor._desktop_limits(both, {"seven_day": at + 1}), (both, {"seven_day": at + 1}))
         for bad in (None, dict(acct, rate_limits={}), dict(acct, age_s=90_000.0)):
             with patch.object(monitor, "read_account_limits", return_value=bad):
                 self.assertEqual(monitor._desktop_limits(cli, 5.0), (cli, 5.0))

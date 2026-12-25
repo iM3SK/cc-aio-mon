@@ -275,10 +275,11 @@ statusline for its own line, the monitor through
 schema gate as `load_state`). `render_frame(..., rate_limits=<override>)` applies it;
 with no override the function falls back to the passed session's own field.
 
-**Age**: `monitor.cached_rate_limits_mtime()` returns the last write that still
-showed the numbers, the oldest one of the windows (`render_frame(..., rate_limits_mtime=...)`). Past
-`shared.STALE_DIM_SEC` (30 min) the 5HL/7DL rows render dim with `(~13h old)`;
-FBL keeps its own age rule.
+**Age**: `monitor.cached_rate_limits_mtime()` returns per window the last write
+that still showed its numbers (`render_frame(..., rate_limits_mtime=...)`). Past
+`shared.STALE_DIM_SEC` (30 min) that window's row (5HL, 7DL, SPL) renders dim with
+`(~13h old)`; FBL keeps its own age rule. A window that the newest snapshot does not
+have is dropped once it is more than 30 minutes older than that snapshot.
 
 **Caveat**: snapshots carry **no account identifier**, so with multiple accounts
 running concurrently this may surface another account's limits. Single-account
@@ -936,7 +937,7 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 **Functions** (with source)
 - `ensure_data_dir()` – `shared.py`
 - `is_safe_dir()`, `is_own_dir()` – `shared.py`
-- `account_rate_limits()`, `stamp_limits()` – `shared.py`
+- `account_rate_limits()`, `window_time()`, `stamp_limits()` – `shared.py`
 - `purge_data_dir()` – `shared.py`
 - `safe_read()` – `shared.py`
 - `load_history()` – `shared.py`

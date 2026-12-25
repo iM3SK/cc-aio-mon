@@ -296,7 +296,7 @@ Both scripts import shared.py for shared BRN/CTR calculation.
 | 50-79% | Yellow | Approaching limits |
 | >= 80% | Red | Critical |
 
-The ranges apply to CTX, 5HL, FBL, 7DL, SPL and CTR in the statusline and the dashboard. CHR is judged by its miss rate: yellow at a 50 % hit rate or less, red at 20 % or less. BRN turns yellow above `CLAUDE_WARN_BRN`. Cost values (CST, TDY, WEK, cost breakdown) are purple and have no threshold; APR is a blue informational bar. 5HL and FBL turn dim with `~` before the percentage once the value shown is older than 30 minutes (5HL: a last known value shown because the current event carried no rate limits). CCH uses its own time-based scale: green countdown, yellow below 20 % of the cache TTL, red once the cache is cold.
+The ranges apply to CTX, 5HL, FBL, 7DL, SPL and CTR in the statusline and the dashboard. CHR is judged by its miss rate: yellow at a 50 % hit rate or less, red at 20 % or less. BRN turns yellow above `CLAUDE_WARN_BRN`. Cost values (CST, TDY, WEK, cost breakdown) are purple and have no threshold; APR is a blue informational bar. 5HL, 7DL, SPL and FBL each turn dim once the value shown is older than 30 minutes, with `~` before the percentage in the statusline and the age in the dashboard. CCH uses its own time-based scale: green countdown, yellow below 20 % of the cache TTL, red once the cache is cold.
 
 ## Configuration
 

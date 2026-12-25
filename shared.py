@@ -538,13 +538,15 @@ _limits_memo: dict = {}  # path -> (mtime_ns, size, rate_limits, seen)
 
 
 def account_rate_limits(data_dir, now=None, own=None, skip_sid=None):
-    """(rate_limits, time) for the account, (None, None) when nobody knows them.
+    """(rate_limits, times) for the account, (None, None) when nobody knows them.
 
     The limits are per account, every session's snapshot holds what that session
     saw last. Each window comes from the session whose numbers changed last;
-    `time` is the last write that still showed them (the oldest one of the
-    windows), None when it is unknown. `own` = (rate_limits, stamp_limits()) of
-    the event being drawn, `skip_sid` the session whose snapshot it replaces."""
+    `times` holds per window the last write that still showed them, None when
+    it is unknown (read it with window_time()). A window the newest source no
+    longer has is dropped once it is STALE_DIM_SEC older: another plan or
+    account. `own` = (rate_limits, stamp_limits()) of the event being drawn,
+    `skip_sid` the session whose snapshot it replaces."""
     now = time.time() if now is None else now
     found, memo = [], {}
     if own and as_dict(own[0]):
@@ -584,7 +586,18 @@ def account_rate_limits(data_dir, now=None, own=None, skip_sid=None):
                 best[key] = (at, written, window)
     if not best:
         return None, None
-    return {k: v[2] for k, v in best.items()}, min(v[1] for v in best.values()) or None
+    latest, latest_rl, _ = max(found, key=lambda source: source[0])
+    kept = {k: v for k, v in best.items()
+            if as_dict(latest_rl.get(k)) or latest - v[1] <= STALE_DIM_SEC}
+    if not kept:
+        return None, None
+    return {k: v[2] for k, v in kept.items()}, {k: v[1] or None for k, v in kept.items()}
+
+
+def window_time(times, key):
+    """The time of one window: `times` is a dict per window or one number for
+    all of them. None when it is unknown."""
+    return (_num(times.get(key) if isinstance(times, dict) else times, 0) or None)
 
 
 DEAD_SESSION_TTL = 2 * SECONDS_1D                # a dead session's snapshot

@@ -32,7 +32,7 @@ import time
 from datetime import datetime
 
 from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, read_tail, atomic_write_text,
-                    LIMITS_SEEN_KEY, account_rate_limits, stamp_limits, purge_data_dir, is_own_dir,
+                    LIMITS_SEEN_KEY, account_rate_limits, window_time, stamp_limits, purge_data_dir, is_own_dir,
                     kill_process_tree,
                     f_tok, f_cost_value, f_cd, nonnegative_number,
                     ensure_data_dir, ensure_utf8_stdout, load_history as _shared_load_history,
@@ -153,6 +153,8 @@ CC_MARGIN = 4
 def seg_model(data):
     name = _sanitize(as_dict(data.get("model")).get("display_name", ""))
     name = strip_context_suffix(name).replace(" (200k)", "")
+    if not name:
+        return None
     text = f"{B}{C_LABEL}{name}{R}"
     return text, sum(char_width(c) for c in _ANSI_RE.sub("", text))
 
@@ -359,7 +361,7 @@ def _last_known_rate_limits_at(hist):
     (2) the freshest *.json snapshot across all sessions (account-wide, since
     5H/7D limits are per-account). rate_limits is None when nothing usable is
     found.
-    observed_at is the history row's `t` or the snapshot's mtime; None when the
+    observed_at is the history row's `t` or the snapshot's time per window; None when the
     row carries no usable time (unknown age never dims). A history row older
     than STALE_DIM_SEC yields to a fresher snapshot of another session — the
     limits are per account, so an idle session must not dim a value that a
@@ -377,7 +379,8 @@ def _last_known_rate_limits_at(hist):
             own_rl, own_t = entry["rate_limits"], t  # stale: a snapshot must beat it
             break
     rl, seen_at = account_rate_limits(DATA_DIR)
-    if rl is None or (own_rl is not None and (seen_at or 0.0) <= own_t):
+    newest = max((window_time(seen_at, key) or 0.0 for key in rl or ()), default=0.0)
+    if rl is None or (own_rl is not None and newest <= own_t):
         return own_rl, (own_t if own_rl is not None else None)
     return rl, seen_at
 
@@ -399,6 +402,8 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
     project the user switched on. SPL exists only behind a gateway with a spend
     limit and stays longer than 7DL. Every other segment keeps the historic
     drop-from-the-right order.
+
+    `rl_age` is the age of the limits, a dict per window or one number for all.
     """
     sv = _SEP_VLEN
 
@@ -409,10 +414,10 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
         (5.75, seg_effort(data)),
         (1, seg_ctx(data)),
         (5, seg_cache(data)),
-        (2, seg_5hl(data, rl_age)),
+        (2, seg_5hl(data, window_time(rl_age, "five_hour"))),
         (4, seg_fable(fable)),
-        (3, seg_7dl(data, rl_age)),
-        (2.5, seg_spend(data, rl_age)),
+        (3, seg_7dl(data, window_time(rl_age, "seven_day"))),
+        (2.5, seg_spend(data, window_time(rl_age, "spend_limit"))),
         (6, seg_cost(data)),
         (7, seg_brn(brn)),
     ] if s is not None]
@@ -574,7 +579,8 @@ def main():
     else:
         rl, seen_at = _last_known_rate_limits_at(hist)
     display = {**data, "rate_limits": rl} if rl else data
-    rl_age = max(0.0, now - seen_at) if rl and seen_at is not None else None
+    seen_at = {key: window_time(seen_at, key) for key in rl or ()}
+    rl_age = {key: max(0.0, now - at) for key, at in seen_at.items() if at is not None}
 
     fable = read_fable_weekly()
     cols = max(1, _get_terminal_width(fallback=120) - CC_MARGIN)

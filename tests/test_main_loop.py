@@ -348,6 +348,16 @@ class TestUnixTerminal(unittest.TestCase):
                 os.close(master)
                 os.close(slave)
 
+    def test_suspend_waits_for_the_main_loop(self):
+        """The signal can arrive inside a write, where a second write fails."""
+        out = io.StringIO()
+        with patch("monitor._suspend_asked", False), patch("monitor._screen_on", True), \
+             contextlib.redirect_stdout(out):
+            monitor._ask_suspend(20, None)
+            self.assertTrue(monitor._suspend_asked)
+            self.assertTrue(monitor._screen_on)
+        self.assertEqual(out.getvalue(), "")
+
     def _read_until(self, fd, marker, timeout=10):
         import select
         seen = b""
@@ -387,6 +397,18 @@ class TestCrashHook(unittest.TestCase):
             monitor._leave_screen()
             monitor._leave_screen()
         self.assertEqual(out.getvalue().count(monitor.ALT_OFF), 1)
+
+    def test_failed_write_is_tried_again(self):
+        class Broken(io.StringIO):
+            def write(self, _text):
+                raise RuntimeError("reentrant call")
+        out = io.StringIO()
+        with patch("monitor._screen_on", True), patch("monitor._restore_term"):
+            with patch.object(sys, "stdout", Broken()), self.assertRaises(RuntimeError):
+                monitor._leave_screen()
+            with contextlib.redirect_stdout(out):
+                monitor._leave_screen()
+        self.assertIn(monitor.ALT_OFF, out.getvalue())
 
 
 class TestScreens(unittest.TestCase):

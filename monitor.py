@@ -70,7 +70,7 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     git_current_branch, git_tracked_changes, git_ahead_behind, git_remote_version,
                     git_new_commits, git_remote_changelog_entry, git_head_commit, git_remote_commit,
                     git_fast_forward, is_downgrade,
-                    rotate_crash_log, acquire_singleton_lock, purge_data_dir, account_rate_limits,
+                    rotate_crash_log, acquire_singleton_lock, purge_data_dir, account_rate_limits, window_time,
                     read_fable_weekly, fable_display_state, STALE_DIM_SEC,
                     FABLE_MAX_AGE, read_account_limits, spawn_usage_refresh,
                     E, R, B, C_RED, C_GRN, C_YEL, C_ORN, C_TEAL, C_CYN, C_BLU, C_NAV,
@@ -983,20 +983,27 @@ def cached_freshest_rate_limits(fallback, ttl=0.5):
 
 
 def cached_rate_limits_mtime():
-    """Wall-clock time of the numbers behind the last
+    """Wall-clock times (one per window) of the numbers behind the last
     cached_freshest_rate_limits() value, or None when unknown."""
-    mt = _rl_fresh_cache.get("mt")
-    return mt if isinstance(mt, (int, float)) and not isinstance(mt, bool) and mt > 0 else None
+    return _rl_fresh_cache.get("mt")
 
 
-def _desktop_limits(limits, mtime, now=None):
-    """(limits, their epoch) for a desktop app session: the newer of the freshest
-    statusline snapshot and the account limits in Claude Code's usage cache."""
+def _desktop_limits(limits, times, now=None):
+    """(limits, their times) for a desktop app session: per window the newer of
+    the statusline snapshots and the account limits in Claude Code's usage
+    cache. A window the cache lacks stays while it is not much older."""
     acct = read_account_limits(now=now)
-    if (acct is None or not acct["rate_limits"] or acct["age_s"] > FABLE_MAX_AGE
-            or (limits and (mtime or 0) >= acct["fetched_at"])):
-        return limits, mtime
-    return acct["rate_limits"], acct["fetched_at"]
+    if acct is None or not acct["rate_limits"] or acct["age_s"] > FABLE_MAX_AGE:
+        return limits, times
+    fetched, cached = acct["fetched_at"], acct["rate_limits"]
+    merged, merged_times = {}, {}
+    for key in {**as_dict(limits), **cached}:
+        at = window_time(times, key) or 0
+        if key in cached and (not as_dict(limits).get(key) or at < fetched):
+            merged[key], merged_times[key] = cached[key], fetched
+        elif key in cached or fetched - at <= STALE_DIM_SEC:
+            merged[key], merged_times[key] = limits[key], at or None
+    return merged, merged_times
 
 
 def _refresh_desktop_limits():
@@ -1363,11 +1370,12 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     # no Fable pool); fable_display_state() hides a too-old or expired cache.
     fable_state = fable_display_state(fable)
     # Limits come from the newest numbers of any CLI session; past
-    # STALE_DIM_SEC they render dim with their age (the statusline rule for
-    # 5HL), so an old number never passes for a live one.
-    rl_age = time.time() - rate_limits_mtime if rate_limits_mtime else None
-    old_tag = (f"  {C_MUT}(~{_f_age(rl_age)} old){R}"
-               if rl_age is not None and rl_age > STALE_DIM_SEC else "")
+    # STALE_DIM_SEC a window renders dim with its age (as in the statusline),
+    # so an old number never passes for a live one.
+    def old_tag(key):
+        at = window_time(rate_limits_mtime, key)
+        age = time.time() - at if at else 0
+        return f"  {C_MUT}(~{_f_age(age)} old){R}" if age > STALE_DIM_SEC else ""
 
     def _render_rate_limit(data_obj, label, tag="", dim=False):
         """SIZE-002: shared renderer for every rate-limit block in
@@ -1404,8 +1412,8 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
             fable_tag = f"  {C_MUT}(stale {int(_num(fable.get('age_s'))) // 60}m){R}"
     shown = [
         _render_rate_limit(as_dict(src.get(key)), label,
-                           fable_tag if key == "fable" else old_tag,
-                           dim=bool(old_tag) and key != "fable")
+                           fable_tag if key == "fable" else old_tag(key),
+                           dim=key != "fable" and bool(old_tag(key)))
         for key, label, _legend in _RL_ROWS
     ]
     if not any(shown):
@@ -1546,7 +1554,7 @@ def render_legend(cols, rows):
     buf.append(f"{_hk('u')}   {C_TXT}Update Manager{R} {C_MUT}a=apply{R}")
     key("l", "Legend")
     key("1-3", "Token Stats Period", gap=" ")
-    buf.append(f"{_hk('f')}   {C_TXT}Agents: {R}{C_GRN}●{R}{C_TXT} working {R}{C_DIM}○{R}{C_TXT} finished, toggle filter{R}")
+    buf.append(f"{_hk('f')}   {C_TXT}Agents filter: {R}{C_GRN}●{R}{C_TXT} working {R}{C_DIM}○{R}{C_TXT} finished{R}")
     buf.extend(_pack_items(
         [f"{_hk('↑↓ jk')} {C_TXT}Scroll modal / move picker{R}",
          f"{C_MUT}PgUp/Dn Home/End{R}"],
@@ -2702,6 +2710,8 @@ def render_stats(cols, rows, period="all"):
     )
 
     buf.extend(_heading("MODELS", SW))
+    # One label width, so the bars start in the same column (FBL has 3 letters).
+    label_w = max((len(" ".join(filter(None, _model_code(mid)))) for mid in models), default=0)
     for i, (mid, st) in enumerate(sorted_models):
         if i > 0:
             buf.append("")
@@ -2710,7 +2720,8 @@ def render_stats(cols, rows, period="all"):
         total_m = _total_tokens(st)
         pct = total_m / total_all * 100 if total_all else 0
         ver_tag = f" {C_MUT}{ver}{R}" if ver else ""
-        buf.append(f"{color}{B}{code}{R}{ver_tag} {mkbar(pct, color)}")
+        pad = " " * (label_w - len(" ".join(filter(None, (code, ver)))))
+        buf.append(f"{color}{B}{code}{R}{ver_tag}{pad} {mkbar(pct, color)}")
         buf.append(
             f"    {C_MUT}INP:{R} {color}{f_tok(st['input'])}{R}"
             f" {C_MUT}OUT:{R} {color}{f_tok(st['output'])}{R}"
@@ -3076,19 +3087,31 @@ def _leave_screen():
     global _screen_on
     if not _screen_on:
         return
-    _screen_on = False
     _restore_term()
     sys.stdout.write(SHOW_CUR + ALT_SCROLL_OFF + ALT_OFF)
     sys.stdout.flush()
+    _screen_on = False  # last: a failed write is tried again on exit
 
 
-def _suspend(*_args):
-    """Ctrl+Z: hand the terminal to the shell, stop, take it back after `fg`."""
+_suspend_asked = False
+
+
+def _ask_suspend(*_args):
+    """Ctrl+Z. The signal can arrive inside a write to the terminal, where a
+    second one fails, so the main loop suspends between two frames."""
+    global _suspend_asked
+    _suspend_asked = True
+
+
+def _suspend():
+    """Hand the terminal to the shell, stop, take it back after `fg`."""
+    global _suspend_asked
+    _suspend_asked = False
     _leave_screen()
     signal.signal(signal.SIGTSTP, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTSTP)
     # Stopped here until SIGCONT.
-    signal.signal(signal.SIGTSTP, _suspend)
+    signal.signal(signal.SIGTSTP, _ask_suspend)
     _enter_screen()
 
 
@@ -3229,7 +3252,7 @@ def main():
     atexit.register(cleanup)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
     if hasattr(signal, "SIGTSTP"):
-        signal.signal(signal.SIGTSTP, _suspend)
+        signal.signal(signal.SIGTSTP, _ask_suspend)
 
     sid = args.session
     sid_path = None     # transcript path when `sid` is a desktop app session
@@ -3269,6 +3292,8 @@ def main():
 
     try:
         while True:
+            if _suspend_asked:
+                _suspend()
             cols, rows = shutil.get_terminal_size((80, 24))
             size_changed = (cols, rows) != last_size
             last_size = (cols, rows)

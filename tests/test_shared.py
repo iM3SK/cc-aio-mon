@@ -2514,19 +2514,35 @@ class TestAccountLimits(unittest.TestCase):
         self._snap("busy", self._rl(60), self.NOW - 30, at=self.NOW - 30)
         rl, at = self._get()
         self.assertEqual(rl["five_hour"]["used_percentage"], 60)
-        self.assertAlmostEqual(at, self.NOW - 30, delta=1)
+        self.assertAlmostEqual(at["five_hour"], self.NOW - 30, delta=1)
 
     def test_each_window_comes_from_its_newest_source(self):
         self._snap("a", self._rl(1), self.NOW - 10, at=self.NOW - 10)
         self._snap("b", self._rl(2, "seven_day"), self.NOW - 500, at=self.NOW - 500)
         rl, at = self._get()
         self.assertEqual({k: v["used_percentage"] for k, v in rl.items()}, {"five_hour": 1, "seven_day": 2})
-        self.assertAlmostEqual(at, self.NOW - 500, delta=1)
+        self.assertAlmostEqual(at["five_hour"], self.NOW - 10, delta=1)
+        self.assertAlmostEqual(at["seven_day"], self.NOW - 500, delta=1)
+
+    def test_window_the_newest_source_lacks_goes_when_old(self):
+        self._snap("left", self._rl(80, "spend_limit"), self.NOW - 36000, at=self.NOW - 36000)
+        self.assertIn("spend_limit", self._get()[0])  # nobody knows better
+        own = {**self._rl(20), **self._rl(40, "seven_day")}
+        rl, at = self._get(own=(own, shared.stamp_limits(own, {}, self.NOW)))
+        self.assertEqual(rl, own)
+        self.assertEqual(at, {"five_hour": self.NOW, "seven_day": self.NOW})
+
+    def test_window_time(self):
+        self.assertEqual(shared.window_time({"a": 5.0, "b": None}, "a"), 5.0)
+        self.assertIsNone(shared.window_time({"a": 5.0, "b": None}, "b"))
+        self.assertIsNone(shared.window_time({"a": 5.0}, "c"))
+        self.assertEqual(shared.window_time(7.0, "c"), 7.0)
+        self.assertIsNone(shared.window_time(None, "c"))
 
     def test_same_numbers_seen_again_are_fresh(self):
         self._snap("a", self._rl(5), self.NOW - 5000, at=self.NOW - 5000)
         self._snap("b", self._rl(5), self.NOW - 5, at=self.NOW - 5)
-        self.assertAlmostEqual(self._get()[1], self.NOW - 5, delta=1)
+        self.assertAlmostEqual(self._get()[1]["five_hour"], self.NOW - 5, delta=1)
 
     def test_file_from_the_future_loses(self):
         self._snap("future", self._rl(10), self.NOW + 86400)
@@ -2541,7 +2557,7 @@ class TestAccountLimits(unittest.TestCase):
         self.assertEqual(self._get(skip_sid="s1"), (None, None))
         own = self._rl(20)
         rl, at = self._get(own=(own, shared.stamp_limits(own, {}, self.NOW)), skip_sid="s1")
-        self.assertEqual((rl, at), (own, self.NOW))
+        self.assertEqual((rl, at), (own, {"five_hour": self.NOW}))
 
 
 class TestPurgeDataDir(unittest.TestCase):
