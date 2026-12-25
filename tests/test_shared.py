@@ -1103,6 +1103,25 @@ class TestCalcRatesOrdering(unittest.TestCase):
         self.assertAlmostEqual(brn, 1.5, places=4)
         self.assertAlmostEqual(ctr, 15.0, places=4)
 
+    def test_ctr_counts_from_the_last_context_reset(self):
+        # 70 -> 90 %, compaction to 10 %, then +2 %/min for 20 minutes.
+        hist = [self._mk(self._T + i * 60, i * 0.01, 70 + i) for i in range(21)]
+        hist += [self._mk(self._T + (21 + i) * 60, 0.21 + i * 0.01, 10 + 2 * i) for i in range(21)]
+        brn, ctr = shared.calc_rates(hist)
+        self.assertAlmostEqual(brn, 0.01, places=4)
+        self.assertAlmostEqual(ctr, 2.0, places=4)
+
+    def test_ctr_right_after_reset_is_unknown(self):
+        hist = [self._mk(self._T, 0.0, 80.0), self._mk(self._T + 60, 0.1, 90.0),
+                self._mk(self._T + 120, 0.2, 10.0)]
+        self.assertIsNone(shared.calc_rates(hist)[1])
+
+    def test_ctr_ignores_small_dips_and_missing_readings(self):
+        hist = [self._mk(self._T, 0.0, 10.0), self._mk(self._T + 60, 0.0, 14.0),
+                self._mk(self._T + 120, 0.0, 12.0), self._mk(self._T + 180, 0.0, None),
+                self._mk(self._T + 240, 0.0, 18.0)]
+        self.assertAlmostEqual(shared.calc_rates(hist)[1], 2.0, places=4)
+
     def test_non_dict_entries_do_not_crash(self):
         self.assertEqual(shared.calc_rates([None, "x"]), (None, None))
 
@@ -1379,6 +1398,32 @@ class TestReadFableWeekly(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertIsNone(shared.read_fable_weekly(self.dir / "nope.json"))
+        self.assertIsNone(shared.read_account_limits(self.dir / "nope.json"))
+
+    def _account_doc(self, **util):
+        doc = _fable_doc()
+        doc["cachedUsageUtilization"]["utilization"].update(util)
+        return doc
+
+    def test_account_limits(self):
+        self._write(self._account_doc(
+            five_hour=None, seven_day={"utilization": 12, "resets_at": "2027-01-01T00:00:00+00:00"}))
+        got = shared.read_account_limits(self.path, now=_FABLE_FETCHED + 42)
+        # A window the account does not report has no row; the shape is the statusline's.
+        self.assertEqual(got["rate_limits"], {"seven_day": {"used_percentage": 12, "resets_at": 1798761600.0}})
+        self.assertAlmostEqual(got["age_s"], 42, places=1)
+
+    def test_account_limits_reject_bad_values_and_other_account(self):
+        self._write(self._account_doc(five_hour={"utilization": "x"}, seven_day={"utilization": 250}))
+        got = shared.read_account_limits(self.path, now=_FABLE_FETCHED)
+        self.assertEqual(got["rate_limits"], {"seven_day": {"used_percentage": 100, "resets_at": 0.0}})
+        doc = self._account_doc(seven_day={"utilization": 12})
+        doc["cachedUsageUtilization"]["accountUuid"] = "a"
+        doc["oauthAccount"] = {"accountUuid": "b"}
+        self.assertIsNone(shared.extract_account_limits(doc))
+        doc = self._account_doc(seven_day={"utilization": 12})
+        doc["cachedUsageUtilization"]["fetchedAtMs"] = None
+        self.assertIsNone(shared.extract_account_limits(doc))
 
     def test_invalid_path_never_raises(self):
         self.assertIsNone(shared.read_fable_weekly(object()))

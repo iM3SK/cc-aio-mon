@@ -674,7 +674,8 @@ class TestTrimHistory(unittest.TestCase):
         # F-035: lines of ~3 KiB push the file past HISTORY_READ_MAX before it
         # reaches HISTORY_TRIM_TO lines; the trim must still shrink it.
         import json, tempfile, pathlib
-        from statusline import _trim_history, MAX_FILE_SIZE, HISTORY_READ_MAX
+        from statusline import _trim_history, MAX_FILE_SIZE
+        from shared import HISTORY_READ_MAX
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl",
                                           delete=False, encoding="utf-8")
         pad = "x" * 3000
@@ -733,6 +734,59 @@ class TestTrimHistory(unittest.TestCase):
             self.assertNotIn('{"deep": true}', result)
         finally:
             p.unlink()
+
+
+class TestTrimKeepsCrossSessionCost(unittest.TestCase):
+    """TDY / WEK of a history trimmed as it grows match the untrimmed one."""
+
+    def _entries(self, days, per_day, first_cost=0.0):
+        from datetime import datetime, timedelta
+        noon = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        cost = first_cost
+        for back in days:
+            start = (noon - timedelta(days=back)).timestamp()
+            for i in range(per_day):
+                cost += 0.05
+                yield {"session_id": "wk", "_schema_version": 1, "pad": "x" * 1500,
+                       "context_window": {"used_percentage": 20.0},
+                       "cost": {"total_cost_usd": round(cost, 2)}, "t": start + i * 0.05}
+
+    def _totals(self, days, per_day):
+        import json, pathlib, tempfile
+        import monitor, statusline
+        got = []
+        for trim in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                f = pathlib.Path(td) / "wk.jsonl"
+                buf, size, trims = [], 0, 0
+                for e in self._entries(days, per_day):
+                    buf.append(json.dumps(e) + "\n")
+                    size += len(buf[-1])
+                    if trim and size > statusline.MAX_FILE_SIZE:
+                        f.write_text("".join(buf), encoding="utf-8")
+                        statusline._trim_history(f)
+                        self.assertLessEqual(f.stat().st_size, statusline.MAX_FILE_SIZE // 2)
+                        buf = f.read_text(encoding="utf-8").splitlines(True)
+                        size, trims = f.stat().st_size, trims + 1
+                f.write_text("".join(buf), encoding="utf-8")
+                self.assertEqual(trims > 1, trim)
+                with patch.object(monitor, "DATA_DIR", pathlib.Path(td)):
+                    got.append(monitor.calc_cross_session_costs())
+                    if trim:
+                        rates = monitor.load_history("wk", 5000)
+                        self.assertFalse([e for e in rates if e.get("_daily")])
+        return got
+
+    def test_week_of_events(self):
+        plain, trimmed = self._totals(range(9, -1, -1), 250)
+        self.assertAlmostEqual(trimmed[0], plain[0])
+        self.assertAlmostEqual(trimmed[1], plain[1])
+        self.assertGreater(plain[1], plain[0])
+
+    def test_session_resumed_after_a_long_pause(self):
+        plain, trimmed = self._totals((30, 20, 3, 0), 600)
+        self.assertAlmostEqual(trimmed[0], plain[0])
+        self.assertAlmostEqual(trimmed[1], plain[1])
 
 
 # ---------------------------------------------------------------------------
@@ -1201,6 +1255,15 @@ class TestMaybeRefreshFable(unittest.TestCase):
             self.assertTrue(statusline._maybe_refresh_fable(_fbl(age_s=800), ttl=300, now=_NOW + 301))
         self.assertEqual(po.call_count, 2)
 
+    def test_missing_cache_is_due(self):
+        # The monitor asks for a desktop app session: no cache yet is no reason to wait.
+        with patch("statusline.subprocess.Popen") as po:
+            self.assertTrue(shared.spawn_usage_refresh(self.dd, None, ttl=300, now=_NOW))
+            self.assertFalse(shared.spawn_usage_refresh(self.dd, None, ttl=300, now=_NOW + 10))
+            self.assertFalse(shared.spawn_usage_refresh(self.dd, None, ttl=0, now=_NOW + 999))
+        self.assertEqual(pathlib.Path(po.call_args[0][0][1]).name, "statusline.py")
+        self.assertEqual(po.call_count, 1)
+
     def test_spawn_failure_is_swallowed(self):
         with patch("statusline.subprocess.Popen", side_effect=OSError("boom")):
             self.assertFalse(statusline._maybe_refresh_fable(_fbl(age_s=400), ttl=300, now=_NOW))
@@ -1230,7 +1293,7 @@ class TestRunFableRefresh(unittest.TestCase):
 
     def test_runs_get_usage_control_request(self):
         proc = self._proc()
-        with patch("statusline.read_fable_weekly", side_effect=[_fbl(age_s=400), _fbl(age_s=0)]), \
+        with patch("statusline.read_account_limits", side_effect=[None, {"age_s": 0.0}]), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc) as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "refreshed")
@@ -1250,7 +1313,7 @@ class TestRunFableRefresh(unittest.TestCase):
     def test_nonzero_exit_is_failure_and_releases_lock(self):
         proc = self._proc()
         proc.returncode = 1
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc):
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "error")
@@ -1259,16 +1322,16 @@ class TestRunFableRefresh(unittest.TestCase):
         holder.close()
 
     def test_zero_exit_without_fresh_cache_is_failure(self):
-        for after in (None, _fbl(age_s=400)):
+        for after in (None, {"age_s": 400.0}):
             with self.subTest(after=after), \
-                 patch("statusline.read_fable_weekly", side_effect=[_fbl(age_s=400), after]), \
+                 patch("statusline.read_account_limits", side_effect=[{"age_s": 400.0}, after]), \
                  patch("statusline.which_abs", return_value="/bin/claude"), \
                  patch("statusline.subprocess.Popen", return_value=self._proc()):
                 self.assertEqual(statusline.run_fable_refresh(ttl=300), "error")
 
     def test_usage_child_does_not_inherit_nested_session_marker(self):
         with patch.dict(os.environ, {"CLAUDECODE": "1", "FABLE_FIXTURE_ENV": "preserved"}), \
-             patch("statusline.read_fable_weekly", side_effect=[_fbl(age_s=400), _fbl(age_s=0)]), \
+             patch("statusline.read_account_limits", side_effect=[None, {"age_s": 0.0}]), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=self._proc()) as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "refreshed")
@@ -1279,7 +1342,7 @@ class TestRunFableRefresh(unittest.TestCase):
     def test_communication_error_kills_reaps_and_releases_lock(self):
         proc = self._proc()
         proc.communicate.side_effect = [OSError("fixture pipe error"), ("", "")]
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc), \
              patch("statusline._kill_tree") as kt:
@@ -1305,13 +1368,13 @@ class TestRunFableRefresh(unittest.TestCase):
             holder.close()
 
     def test_skips_when_already_refreshed(self):
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=5)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 5.0}), \
              patch("statusline.subprocess.Popen") as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "fresh")
         po.assert_not_called()
 
     def test_missing_claude_binary(self):
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value=None), \
              patch("statusline.subprocess.Popen") as po:
             self.assertEqual(statusline.run_fable_refresh(ttl=300), "no-claude")
@@ -1319,7 +1382,7 @@ class TestRunFableRefresh(unittest.TestCase):
 
     def test_timeout_kills_tree(self):
         proc = self._proc(timeout=True)
-        with patch("statusline.read_fable_weekly", return_value=_fbl(age_s=400)), \
+        with patch("statusline.read_account_limits", return_value={"age_s": 400.0}), \
              patch("statusline.which_abs", return_value="/bin/claude"), \
              patch("statusline.subprocess.Popen", return_value=proc), \
              patch("statusline._kill_tree") as kt:

@@ -71,6 +71,7 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     git_new_commits, git_remote_changelog_entry, git_head_commit, git_pull_ff_only,
                     rotate_crash_log, acquire_singleton_lock,
                     read_fable_weekly, fable_display_state, STALE_DIM_SEC,
+                    FABLE_MAX_AGE, read_account_limits, spawn_usage_refresh,
                     E, R, B, C_RED, C_GRN, C_YEL, C_ORN, C_TEAL, C_CYN, C_BLU, C_NAV,
                     C_WHT, C_TXT, C_MUT, C_DIM, C_LABEL, C_MONEY, C_INFO,
                     level_color, brn_color, WARN_BRN, _env_float)
@@ -258,9 +259,25 @@ if IS_WIN:
         _orig_console_output_cp = None
 
 else:
+    import codecs
     import select
     import termios
     import tty
+
+    # Decoded characters read from the terminal but not handled yet. Reading
+    # through sys.stdin would hide them in Python's own buffer, where select()
+    # cannot see them, so an arrow key would act only after the next key press.
+    _key_buf = [""]
+    _key_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def _next_char():
+        """Next typed character, or "" when none is waiting."""
+        if not _key_buf[0]:
+            fd = sys.stdin.fileno()
+            if select.select([fd], [], [], 0)[0]:
+                _key_buf[0] = _key_decoder.decode(os.read(fd, 1024))
+        ch, _key_buf[0] = _key_buf[0][:1], _key_buf[0][1:]
+        return ch
 
     # In-progress escape sequence carried across poll_key calls. A sequence
     # split over multiple reads (slow SSH/tmux, bursty wheel) is buffered here
@@ -320,10 +337,9 @@ else:
             k = _key_pushback[0]
             _key_pushback[0] = None
             return k
-        r, _, _ = select.select([sys.stdin], [], [], 0)
-        if not r:
+        ch = _next_char()
+        if not ch:
             return None
-        ch = sys.stdin.read(1)
         if _esc_buf[0]:  # mid-sequence from a previous (split) read
             _esc_buf[0] += ch
             return _resolve_esc()
@@ -332,10 +348,10 @@ else:
             # Fast path: pull immediately-available bytes so atomic sequences
             # resolve in this one call; anything not yet arrived stays buffered.
             for _ in range(32):
-                r2, _, _ = select.select([sys.stdin], [], [], 0)
-                if not r2:
+                ch = _next_char()
+                if not ch:
                     break
-                _esc_buf[0] += sys.stdin.read(1)
+                _esc_buf[0] += ch
                 tok = _resolve_esc()
                 if not _esc_buf[0]:  # resolved (token or dropped)
                     return tok
@@ -532,16 +548,28 @@ CST_MAX = max(0.001, _env_float("CC_MON_CST_MAX", 1000.0)) # $ ceiling
 # ---------------------------------------------------------------------------
 # Smart warnings
 # ---------------------------------------------------------------------------
+RATE_IDLE_SEC = 120  # without a newer reading, a rate describes the past
+
+
+def _rate_is_current(hist, group, field, now=None):
+    """True while the last `group.field` reading in `hist` is recent. BRN and CTR
+    keep the rate of the last activity; a warning must not outlive it."""
+    now = time.time() if now is None else now
+    return any(now - _num(e.get("t"), 0) <= RATE_IDLE_SEC
+               and nonnegative_number(as_dict(e.get(group)).get(field)) is not None
+               for e in reversed(hist) if isinstance(e, dict))
+
+
 def collect_warnings(data, cpm, xpm):
     """Returns list of warning label strings for active conditions."""
     warnings = []
     # CTF — context filling fast
-    if xpm and xpm > 0:
-        ctx_pct = _num(as_dict(data.get("context_window")).get("used_percentage"))
+    ctx_pct = nonnegative_number(as_dict(data.get("context_window")).get("used_percentage"))
+    if xpm and xpm > 0 and ctx_pct is not None:  # no reading, e.g. right after /compact
         if ctx_pct < 100:
             eta_mins = (100 - ctx_pct) / xpm
             if eta_mins < 30:
-                warnings.append(f"CTF <{max(1, int(eta_mins))}m")
+                warnings.append(f"CTF <{max(1, math.ceil(eta_mins))}m")
     # BRN
     if cpm and cpm > WARN_BRN:
         warnings.append(f"BRN {cpm:.4f}$/min")
@@ -553,7 +581,7 @@ def collect_warnings(data, cpm, xpm):
 # ---------------------------------------------------------------------------
 # Guarded by _cost_cache_lock: read by the render thread, written by cost-scan
 # daemon thread (_cost_scan_worker). Mirrors the _rls_data_lock pattern.
-_cost_cache = {"t": 0.0, "today": 0.0, "week": 0.0}
+_cost_cache = {"t": 0.0, "today": 0.0, "week": 0.0, "est": False}  # est: part is a transcript estimate
 _cost_cache_lock = threading.Lock()
 
 
@@ -668,7 +696,9 @@ def _baseline_delta(entries, cutoff_ts):
         t = _num(e.get("t"), 0)
         if t <= 0:
             continue  # unplaceable (missing/invalid t) — can't partition it
-        cost = _num(as_dict(e.get("cost")).get("total_cost_usd"))
+        cost = nonnegative_number(as_dict(e.get("cost")).get("total_cost_usd"))
+        if cost is None:
+            continue  # no reading is not a cost of 0
         if t < cutoff_ts:
             baseline = cost
         else:
@@ -680,12 +710,20 @@ def _baseline_delta(entries, cutoff_ts):
     return max(0.0, final - baseline)
 
 
-def calc_cross_session_costs():
-    """Aggregate cost across all sessions for today and this week."""
+def _cost_window_starts():
+    """Epoch starts of TDY and WEK: local midnight, also in a week with a clock
+    change."""
+    today = datetime.today().date()
+    return tuple(datetime.combine(d, datetime.min.time()).timestamp()
+                 for d in (today, today - timedelta(days=6)))
+
+
+def calc_cross_session_costs(counted=None):
+    """Aggregate cost for today and this week across all sessions with a
+    statusline history. Their IDs are added to the set `counted`."""
     if not DATA_DIR.exists() or not is_safe_dir(DATA_DIR):
         return 0.0, 0.0
-    today_start = datetime.combine(datetime.today().date(), datetime.min.time()).timestamp()
-    week_start = today_start - 6 * SECONDS_1D
+    today_start, week_start = _cost_window_starts()
     today_total = 0.0
     week_total = 0.0
     for jl in DATA_DIR.glob("*.jsonl"):
@@ -711,6 +749,8 @@ def calc_cross_session_costs():
                 entries.append(entry)
         if not entries:
             continue
+        if counted is not None:
+            counted.add(sid)
         entries.sort(key=lambda e: _num(e.get("t"), 0))
         today_total += _baseline_delta(entries, today_start)
         week_total += _baseline_delta(entries, week_start)
@@ -722,13 +762,17 @@ _cost_scan_lock = threading.Lock()
 
 
 def _cost_scan_worker():
-    """Off-thread cross-session cost aggregation. Writes _cost_cache.
+    """Off-thread cross-session cost aggregation: statusline histories, plus
+    an estimate for sessions that have none (desktop app). Writes _cost_cache.
     On any OS/IO error the cache is updated with sentinel -1.0 values so the
     UI can distinguish 'error' from 'not yet computed' (F-04 / CACHE-04)."""
     try:
-        today, week = calc_cross_session_costs()
+        counted = set()
+        today, week = calc_cross_session_costs(counted)
+        est_today, est_week = transcripts.transcript_costs(_cost_window_starts(), counted)
         with _cost_cache_lock:
-            _cost_cache.update({"t": time.monotonic(), "today": today, "week": week})
+            _cost_cache.update({"t": time.monotonic(), "today": today + est_today,
+                                "week": week + est_week, "est": est_week > 0})
     except (OSError, Exception):  # noqa: BLE001 — best-effort background worker
         with _cost_cache_lock:
             _cost_cache.update({"t": time.monotonic(), "today": -1.0, "week": -1.0})
@@ -991,6 +1035,23 @@ def cached_rate_limits_mtime():
     cached_freshest_rate_limits() value, or None when unknown."""
     mt = _rl_fresh_cache.get("mt")
     return mt if isinstance(mt, (int, float)) and not isinstance(mt, bool) and mt > 0 else None
+
+
+def _desktop_limits(limits, mtime, now=None):
+    """(limits, their epoch) for a desktop app session: the newer of the freshest
+    statusline snapshot and the account limits in Claude Code's usage cache."""
+    acct = read_account_limits(now=now)
+    if (acct is None or not acct["rate_limits"] or acct["age_s"] > FABLE_MAX_AGE
+            or (limits and (mtime or 0) >= acct["fetched_at"])):
+        return limits, mtime
+    return acct["rate_limits"], acct["fetched_at"]
+
+
+def _refresh_desktop_limits():
+    """Keep Claude Code's usage cache fresh while a desktop app session is on
+    screen: no statusline runs there to do it."""
+    acct = read_account_limits()
+    return spawn_usage_refresh(DATA_DIR, acct["age_s"] if acct else None)
 
 
 def _f_age(seconds):
@@ -1274,7 +1335,10 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     buf.append(sep(SW))
 
     # ── Smart warnings (suppressed when stale, blink 500ms) ──
-    _warns = [] if stale else collect_warnings(data, cpm, xpm)
+    _warns = [] if stale else collect_warnings(
+        data,
+        cpm if _rate_is_current(hist, "cost", "total_cost_usd") else None,
+        xpm if _rate_is_current(hist, "context_window", "used_percentage") else None)
     if _warns:
         wc = f"{C_YEL}{B}" if _rls_blink() else C_MUT
         warn_parts = [f"{wc}{w}{R}" for w in _warns]
@@ -1287,14 +1351,15 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     cwt = _num(usage.get("cache_creation_input_tokens", 0))
 
     # ── APR — API Ratio ──
-    if is_desktop:
-        # The transcript records no API time, so the ratio is unknown.
+    if is_desktop and not (api_dur > 0 and dur > 0):
+        # Older transcripts record no request times, so the ratio is unknown.
         buf.append(f"{c(C_LABEL)}{B}APR{R} {mkbar(0, C_DIM)}")
         buf.append(f"    {c(C_MUT)}DUR:{R} {c(C_WHT)}{f_dur(dur) if dur > 0 else '--'}{R} {c(C_MUT)}API: n/a{R}")
     elif dur > 0:
         apr_pct = min(100.0, round(api_dur / dur * 100, 1))
         buf.append(f"{c(C_LABEL)}{B}APR{R} {mkbar(apr_pct, c(C_INFO))}")
-        buf.append(f"    {c(C_MUT)}DUR:{R} {c(C_WHT)}{f_dur(dur)}{R} {c(C_MUT)}API:{R} {c(C_WHT)}{f_dur(api_dur)}{R}")
+        buf.append(f"    {c(C_MUT)}DUR:{R} {c(C_WHT)}{f_dur(dur)}{R} {c(C_MUT)}API:{R} {c(C_WHT)}{f_dur(api_dur)}{R}"
+                   + (f" {c(C_MUT)}est.{R}" if is_desktop else ""))
     else:
         buf.append(f"{c(C_LABEL)}{B}APR{R} {mkbar(0, C_DIM)}")
     buf.append(sep(SW))
@@ -1378,9 +1443,8 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
             for key, label, _legend in _RL_ROWS
         ]
         if not any(shown) and is_desktop:
-            # Limits arrive only through the statusline; a CLI session (any
-            # one — they are per account) supplies them via
-            # cached_freshest_rate_limits.
+            # Neither a CLI session (cached_freshest_rate_limits) nor Claude
+            # Code's usage cache (_desktop_limits) has them.
             buf.append(f"{C_MUT}Rate limits: n/a (desktop app){R}")
         elif not any(shown):
             buf.append(f"{C_MUT}Rate limits: no data{R}")
@@ -1412,13 +1476,19 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     cst_pct = min(100, usd / CST_MAX * 100) if usd > 0 else 0
     buf.append(f"{c(C_LABEL)}{B}CST{R} {mkbar(cst_pct, c(C_MONEY))}")
     reported_cost = f_cost_value(as_dict(data.get("cost")).get("total_cost_usd"))
-    est_tag = f" {C_MUT}est.{R}" if is_desktop else ""
+    est_tag = f" {c(C_MUT)}est.{R}" if is_desktop else ""
+    sess_cost = as_dict(data.get("_session_cost"))
+    if sess_cost.get("agents_missing"):
+        est_tag = f" {c(C_YEL)}est., {_agent_runs(sess_cost['agents_missing'])} missing{R}"
+    if sess_cost.get("unpriced"):
+        est_tag = f" {c(C_YEL)}est., model price unknown{R}"
     buf.append(f"    {c(C_MUT)}CST:{R} {c(C_MONEY)}{reported_cost}{R}{est_tag}")
     # ── Cross-session cost (TDY / WEK) ─────────────────────
     tdy, wek = cached_cross_session_costs()
     tdy_s = f_cost(tdy) if tdy > 0 else "--"
     wek_s = f_cost(wek) if wek > 0 else "--"
-    buf.append(f"    {c(C_MUT)}TDY:{R} {c(C_MONEY)}{tdy_s}{R} {c(C_MUT)}WEK:{R} {c(C_MONEY)}{wek_s}{R}")
+    buf.append(f"    {c(C_MUT)}TDY:{R} {c(C_MONEY)}{tdy_s}{R} {c(C_MUT)}WEK:{R} {c(C_MONEY)}{wek_s}{R}"
+               + (f" {c(C_MUT)}est.{R}" if wek > 0 and _cost_cache["est"] else ""))
     buf.append(sep(SW))
     buf.append(f"{c(C_MUT)}NOW:{R} {c(C_WHT)}{now}{R} {c(C_MUT)}UPD:{R} {c(C_WHT)}{age_s}{R}")
     if added or removed:
@@ -1549,7 +1619,7 @@ def render_legend(cols, rows):
     code(("INP", "Input Cost"), ("OUT", "Output Cost"))
     code(("CRD", "Cache Read Cost"), ("CWR", "Cache Write Cost"))
     code(("SAV", "Cache Savings"))
-    sub("SESSION BREAKDOWN — whole session, aggregated from transcript")
+    sub("SESSION BREAKDOWN — whole session incl. subagents, from transcripts")
     sub("SUM  Sum of estimates (delta warn if >15% off CST)")
     sub("CIN  Total Input - COUT  Total Output - CPM  Cost/Min")
     sub("WSR  Web Search Reqs - WFR  Web Fetch Reqs")
@@ -1670,6 +1740,10 @@ def _cost_thirds(hist):
     return result
 
 
+def _agent_runs(n):
+    return f"{n} agent run{'' if n == 1 else 's'}"
+
+
 def render_cost_breakdown(data, hist, cols, rows):
     """Render session cost breakdown modal."""
     SW = cols
@@ -1722,6 +1796,8 @@ def render_cost_breakdown(data, hist, cols, rows):
         tc_title = "LAST REQUEST (est., std rates)"  # fast mode unknown
     else:
         tc_title = "LAST REQUEST (est.)"
+    if model_id and _entry is None:
+        tc_title = "LAST REQUEST (est., model price unknown)"
     tc_pad = max(0, SW - len(tc_title))
     buf.append(f"{BG_BAR}{C_WHT}{B}{tc_title}{R}{BG_BAR}{' ' * tc_pad}{R}")
     buf.append(sep(SW))
@@ -1769,6 +1845,18 @@ def render_cost_breakdown(data, hist, cols, rows):
                 buf.append(f"{C_MUT}SUM ~{sum_cost} (~= CST {cst_cost}){R}")
         else:
             buf.append(f"{C_MUT}SUM ~{f_cost_value(sess['cost_total'])} (transcript estimate){R}")
+        if sess.get("cost_subagents"):
+            buf.append(f"{C_MUT}incl. subagents ~{f_cost_value(sess['cost_subagents'])}{R}")
+        if sess.get("cost_unlisted"):
+            buf.append(f"{C_MUT}incl. ~{f_cost_value(sess['cost_unlisted'])} not in transcripts{R}")
+        if sess.get("agents_missing"):
+            buf.append(f"{C_YEL}Not counted: {_agent_runs(sess['agents_missing'])}{R}")
+        if sess.get("subagents_skipped"):
+            buf.append(f"{C_YEL}Not counted: {sess['subagents_skipped']} subagent transcript(s){R}")
+        if sess.get("unpriced"):
+            buf.append(f"{C_YEL}No price for {', '.join(sess['unpriced'])}: Sonnet-tier rates used{R}")
+    elif transcripts.session_cost_loading(data):
+        buf.append(f"{C_MUT}Session estimate: reading the transcripts...{R}")
     else:
         buf.append(f"{C_MUT}Session estimate unavailable: no usable transcript data.{R}")
         buf.append(f"{C_MUT}Check transcript access and the {TRANSCRIPT_MAX_BYTES // (1024 * 1024)} MiB file limit.{R}")
@@ -2545,6 +2633,11 @@ def _stats_refresh_async(period):
             _stats_scan_thread = None
 
 
+def _skipped_large_line(n):
+    return (f"{C_YEL}Not counted: {n} transcript(s) over "
+            f"{TRANSCRIPT_MAX_BYTES // (1024 * 1024)} MiB{R}")
+
+
 def render_stats(cols, rows, period="all"):
     SW = cols
     buf = []
@@ -2568,6 +2661,8 @@ def render_stats(cols, rows, period="all"):
         else:
             buf.append(f"{C_MUT}No transcript data found in ~/.claude/projects/{R}")
             buf.append(f"{C_MUT}(stats appear after at least one CC session){R}")
+        if overview.get("skipped_large"):
+            buf.append(_skipped_large_line(overview["skipped_large"]))
         buf.append(sep(SW))
         buf.append(f"{C_DIM}[{R}{C_LABEL}1{R}{C_DIM}]{C_MUT}all [{R}{C_WHT}2{R}{C_DIM}]{C_MUT}7d [{R}{C_WHT}3{R}{C_DIM}]{C_MUT}30d{R}")
         buf.append(f"{C_MUT}press any key to close{R}")
@@ -2591,6 +2686,7 @@ def render_stats(cols, rows, period="all"):
         f"  {C_YEL}({transcripts.MAX_TRANSCRIPT_FILES} file limit){R}"
         if overview.get("truncated") else ""
     )
+    skipped_large = overview.get("skipped_large", 0)
     buf.append(
         f"{C_LABEL}SES{R} {C_WHT}{n_sessions}{R} "
         f"{C_LABEL}DAY{R} {C_WHT}{n_days}{R} "
@@ -2598,6 +2694,8 @@ def render_stats(cols, rows, period="all"):
         f"{C_MUT}/{longest_streak}d{R}{trunc_tag}"
     )
     buf.append(f"{C_LABEL}LSS{R} {C_WHT}{f_dur(longest_ms)}{R} {C_LABEL}PEAK{R} {C_WHT}{most_active}{R}")
+    if skipped_large:
+        buf.append(_skipped_large_line(skipped_large))
 
     # -- Models section --
     total_all = sum(_total_tokens(m) for m in models.values())
@@ -3412,6 +3510,7 @@ def main():
                             break
 
                 if sid_path is not None:
+                    _refresh_desktop_limits()
                     res = transcripts.load_desktop_state(sid, sid_path)
                     if res:
                         last_data, last_hist = res
@@ -3450,14 +3549,17 @@ def main():
             # render_frame. _rls_maybe_check is rate-limited internally
             # (_RLS_TTL) so per-tick invocation here is cheap.
             _rls_maybe_check()
+            limits = cached_freshest_rate_limits(last_data.get("rate_limits"))
+            limits_mt = cached_rate_limits_mtime()
+            if sid_path is not None:
+                limits, limits_mt = _desktop_limits(limits, limits_mt)
             try:
                 flush(
                     render_frame(
                         last_data, last_hist, cols, rows,
                         show_legend, show_menu, show_cost, stale=is_stale,
                         show_agents=show_agents, agents_active_only=agents_active_only,
-                        rate_limits=cached_freshest_rate_limits(last_data.get("rate_limits")),
-                        rate_limits_mtime=cached_rate_limits_mtime(),
+                        rate_limits=limits, rate_limits_mtime=limits_mt,
                         fable=last_fable,
                     ),
                     cols,

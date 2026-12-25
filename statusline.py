@@ -29,16 +29,18 @@ import struct
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, read_tail, is_safe_dir, atomic_write_text,
                     f_tok, f_cost_value, f_cd, nonnegative_number,
                     ensure_data_dir, ensure_utf8_stdout, load_history as _shared_load_history,
                     lock_file_handle, unlock_file_handle, acquire_singleton_lock, which_abs,
-                    _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_READ_MAX, HISTORY_RATE_SAMPLES,
-                    DATA_DIR, RESERVED_SIDS, SCHEMA_VERSION,
+                    _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_AGGREGATE_MAX, HISTORY_RATE_SAMPLES,
+                    DATA_DIR, RESERVED_SIDS, SCHEMA_VERSION, schema_readable, MIN_EPOCH,
                     strip_context_suffix, level_color, brn_color,
                     char_width,
                     read_fable_weekly, fable_display_state, FABLE_REFRESH_SEC, FABLE_SETTINGS_STEM,
+                    read_account_limits, spawn_usage_refresh,
                     STALE_DIM_SEC,
                     projects_config_path, load_projects_config, resolve_project,
                     effort_level, context_tokens,
@@ -420,56 +422,25 @@ def build_line(data, cols, brn=None, fable=None, rl_age=None, project=None):
 # ---------------------------------------------------------------------------
 # Fable usage refresher — Claude Code rewrites `.claude.json`'s usage cache
 # only when something asks for usage (/usage). When our copy is older than the
-# TTL, the statusline spawns ONE detached `statusline.py --refresh-fable`, which
+# TTL, the statusline (and the monitor, for a desktop app session) spawns ONE
+# detached `statusline.py --refresh-fable`, which
 # sends a `get_usage` control request (no prompt) to a headless `claude -p`.
 # This internal protocol is version-dependent: success requires a fresh cache,
 # not just a successful process exit. Claude Code persists the fresh numbers;
 # our files are only a backoff stamp, a lock and hook-disabling settings.
 # ---------------------------------------------------------------------------
 FABLE_REFRESH_TIMEOUT = 20
-_FABLE_STAMP = "fable-refresh.stamp"
 _FABLE_LOCK = "fable-refresh.lock"
 _FABLE_SETTINGS = FABLE_SETTINGS_STEM + ".json"  # reserved stem, see shared.RESERVED_SIDS
-_DETACH_FLAGS = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                 | getattr(subprocess, "DETACHED_PROCESS", 0)
-                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if _IS_WIN else 0
 
 
 def _maybe_refresh_fable(entry, ttl=None, now=None):
-    """Spawn the detached refresher when the cached Fable bucket is older than
-    the TTL. Returns True when a child was spawned. Cheap when nothing is due:
-    one comparison, plus one stat when the cache is old. The backoff stamp
-    keeps concurrent statuslines from spawning in a burst; the child's
-    singleton lock guarantees at most one `claude` process at a time.
-    Accepted residual: the stamp check is not atomic, so statuslines of
-    several sessions firing in the same few milliseconds can each start a
-    helper — every extra helper exits on the lock (~50 ms) without running
-    `claude`, and the next chance is one TTL later."""
-    ttl = FABLE_REFRESH_SEC if ttl is None else ttl
-    if ttl <= 0 or not entry or _num(entry.get("age_s"), 0) <= ttl:
+    """Refresh the usage cache when the cached Fable bucket is older than the
+    TTL (spawn_usage_refresh). Accounts without the pool never pay for it here:
+    5HL and 7DL arrive on stdin. Returns True when a helper was spawned."""
+    if not entry:
         return False
-    t = time.time() if now is None else now
-    if not ensure_data_dir(DATA_DIR):
-        return False
-    stamp = DATA_DIR / _FABLE_STAMP
-    try:
-        last = float(stamp.read_text(encoding="utf-8").strip() or 0)
-    except (OSError, ValueError):
-        last = 0.0
-    if 0 < t - last < ttl:
-        return False
-    if not atomic_write_text(stamp, repr(t)):
-        return False
-    try:
-        subprocess.Popen(
-            [sys.executable, str(pathlib.Path(__file__).resolve()), "--refresh-fable"],
-            cwd=str(DATA_DIR), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, close_fds=True,
-            creationflags=_DETACH_FLAGS, start_new_session=not _IS_WIN,
-        )
-    except (OSError, ValueError):
-        return False
-    return True
+    return spawn_usage_refresh(DATA_DIR, _num(entry.get("age_s"), 0), ttl, now)
 
 
 def _kill_tree(proc):
@@ -505,8 +476,8 @@ def run_fable_refresh(ttl=None):
     if lock is None:
         return "locked"
     try:
-        cur = read_fable_weekly()
-        if cur is not None and _num(cur.get("age_s"), 0) <= ttl:
+        cur = read_account_limits()
+        if cur is not None and cur["age_s"] <= ttl:
             return "fresh"  # another refresher (or /usage) got there first
         # Absolute PATH entries only: the child runs with cwd=DATA_DIR, and
         # shutil.which on Windows would also look in the current directory.
@@ -548,8 +519,8 @@ def run_fable_refresh(ttl=None):
             return "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "error"
         if proc.returncode != 0:
             return "error"
-        updated = read_fable_weekly()
-        if updated is None or _num(updated.get("age_s"), ttl + 1) > ttl:
+        updated = read_account_limits()
+        if updated is None or updated["age_s"] > ttl:
             return "error"
         return "refreshed"
     finally:
@@ -637,6 +608,8 @@ def main():
 # IPC — shared state for monitor.py
 # ---------------------------------------------------------------------------
 HISTORY_TRIM_TO = 1000
+HISTORY_DAILY_KEEP = 8  # active days whose cost baselines survive a trim (WEK spans 7)
+_DAILY_ROOM = 4096  # bytes set aside for those baselines (2 short lines per day)
 # MAX_FILE_SIZE, DATA_DIR imported from shared.py
 
 
@@ -705,17 +678,48 @@ def write_shared_state(data: dict):
         pass
 
 
+def _daily_baselines(lines, tail_start):
+    """Compact cost records for what the trim is about to drop: the first and
+    last entry of each of the newest HISTORY_DAILY_KEEP local days that have
+    entries. monitor._baseline_delta reads only those, so TDY and WEK stay the
+    same after a trim. Entries kept in the tail (index >= tail_start) need none."""
+    days = {}
+    for i, ln in enumerate(lines):
+        entry = json_object(ln)
+        if entry is None or not schema_readable(entry):
+            continue
+        t = _num(entry.get("t"), 0)
+        cost = nonnegative_number(as_dict(entry.get("cost")).get("total_cost_usd"))
+        if t < MIN_EPOCH or cost is None:
+            continue
+        try:
+            day = datetime.fromtimestamp(t).date()
+        except (OverflowError, OSError, ValueError):
+            continue
+        rec = (t, i, cost)
+        first, last = days.get(day, (rec, rec))
+        days[day] = (min(first, rec), max(last, rec))
+    out = []
+    for day in sorted(days)[-HISTORY_DAILY_KEEP:]:
+        for t, i, cost in sorted(set(days[day])):
+            if i < tail_start:
+                out.append(json.dumps({"_schema_version": SCHEMA_VERSION, "_daily": 1, "t": t,
+                                       "cost": {"total_cost_usd": cost}}))
+    return out
+
+
 def _trim_history(path: pathlib.Path):
-    # read_tail: a file that outgrew HISTORY_READ_MAX (long lines) still yields
-    # its newest lines, so the trim always runs instead of letting it grow.
-    raw = read_tail(path, HISTORY_READ_MAX)
+    # read_tail: a file that outgrew HISTORY_AGGREGATE_MAX still yields its
+    # newest lines, so the trim always runs instead of letting it grow. The cap
+    # is the one TDY/WEK are read with, so the daily baselines see the same lines.
+    raw = read_tail(path, HISTORY_AGGREGATE_MAX)
     if raw is None:
         return
     lines = raw.decode("utf-8", errors="replace").splitlines()
     # Keep at most HISTORY_TRIM_TO lines and at most half of MAX_FILE_SIZE, so
     # long lines cannot leave the file above the trigger and re-trim every write.
     kept = lines[-HISTORY_TRIM_TO:]
-    budget = MAX_FILE_SIZE // 2
+    budget = MAX_FILE_SIZE // 2 - _DAILY_ROOM
     size = 0
     start = len(kept)
     while start > 0:
@@ -734,6 +738,7 @@ def _trim_history(path: pathlib.Path):
             except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
             valid.append(ln)
+        valid = _daily_baselines(lines, len(lines) - len(kept)) + valid
         trimmed = "\n".join(valid) + "\n" if valid else ""
         atomic_write_text(path, trimmed)
 

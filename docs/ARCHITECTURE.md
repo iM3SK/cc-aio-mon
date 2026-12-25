@@ -1,6 +1,6 @@
 # CC AIO MON — Architecture Overview
 
-> v1.21.1 · Target reader: new contributor who just cloned the repo.
+> v1.21.4 · Target reader: new contributor who just cloned the repo.
 > Goal: understand "where is what and how do things relate" in ~10 minutes.
 > For the full feature reference see [README.md](../README.md).
 > For the IPC field schema see [FILE-IPC-CONTRACT.md](FILE-IPC-CONTRACT.md).
@@ -21,7 +21,8 @@ JSON**. The separate Fable weekly limit comes from Claude Code's usage cache;
 its age controls whether it is displayed normally, marked stale, or hidden.
 Sessions in the Claude desktop app never run the statusline (the app runs
 Claude Code headless); the monitor reads them from their transcripts in
-`~/.claude/projects/` and labels their metrics as estimates.
+`~/.claude/projects/` and labels their metrics as estimates. Their account
+limits come from Claude Code's usage cache.
 
 Design center: six runtime Python files, stdlib only, no build step, no pip
 install. Python 3.8+ on Windows, macOS, and Linux.
@@ -72,19 +73,22 @@ Segment builders (`seg_project`, `seg_model`, `seg_effort`, `seg_ctx`, `seg_cach
 `build_line()` drops them by a drop rank when the terminal is too narrow (right
 to left, except that FBL goes before 7DL, CCH goes after BRN and CST, before FBL, EFF goes after CST, before PRJ, and PRJ goes after EFF, before CCH). A second entry point,
 `statusline.py --refresh-fable` (`run_fable_refresh`), is the detached helper
-that refreshes Claude Code's usage cache for FBL (`_maybe_refresh_fable`). On Windows, terminal width
+that refreshes Claude Code's usage cache; the statusline starts it for FBL
+(`_maybe_refresh_fable`), the monitor for desktop app sessions
+(`_refresh_desktop_limits`), both through `shared.spawn_usage_refresh`. On Windows, terminal width
 is queried via `CONOUT$` because Claude Code runs this script with all file
 descriptors piped (`_get_terminal_width`).
 
-**monitor.py** — Entry point 2 (interactive TUI). ~3 500 LOC. Owns the event
+**monitor.py** — Entry point 2 (interactive TUI). ~3 600 LOC. Owns the event
 loop, all `render_*` functions, the two-section session picker (CLI /
 desktop app) and the daemon worker threads (see Section 5). The crash logger (`_install_crash_logger`) writes
 uncaught exceptions to `monitor-crash.log` because the alt-screen buffer would
 otherwise swallow any traceback silently. A section index keeps the module navigable. The `test_debt016` maintainability trigger sits at 3700 LOC.
 
-**transcripts.py** — Transcript-derived data, no rendering (~1 400 LOC). The token-stats
+**transcripts.py** — Transcript-derived data, no rendering (~1 700 LOC). The token-stats
 usage scanner (`scan_transcript_stats`), desktop app sessions (`list_desktop_sessions`,
-`load_desktop_state`), the session cost breakdown (`_aggregate_session_cost`), the
+`load_desktop_state`), the session cost breakdown incl. subagents (`_aggregate_session_cost`), the
+TDY / WEK part of sessions without a statusline history (`transcript_costs`), the
 subagent scan (`scan_subagents`), title / effort / permission mode from the transcript
 head and tail, the model metadata and pricing table (`_MODELS`, `_get_pricing`) and
 Claude Code's session registry (`live_session_ids`). `monitor.py` reaches it as
@@ -199,7 +203,7 @@ three run on a recurring cadence while the dashboard renders (`pulse-worker`,
 | `update-checks` | `_cached_update_checks()` | Run the update modal's git checks (branch, clean tree, ahead/behind) off the render thread |
 | `stats-scan` | `_stats_refresh_async()` | Scan `~/.claude/projects` transcripts off-thread, including the first open and period changes; show loading/errors and retain prior results on refresh failure |
 | `subagents-scan` | `_subagents_refresh_async()` | Scan the watched session's `subagents/` dir for the agents fan-out modal |
-| `cost-scan` | `_cost_refresh_async()` | Aggregate cross-session TDY/WEK cost (glob + per-line JSONL re-parse of every session's history) off the render thread; refreshes every 30 s |
+| `cost-scan` | `_cost_refresh_async()` | Aggregate cross-session TDY/WEK cost (glob + per-line JSONL re-parse of every session's history, plus the transcripts of sessions without one, read incrementally) off the render thread; refreshes every 30 s |
 
 All are `daemon=True`: they are killed automatically when the main thread exits,
 so they can never block the terminal restore or hang the process on `q`. The
@@ -227,6 +231,7 @@ thread.
   `_cost_cache` between the `cost-scan` writer and the render thread.
 - Desktop app sessions are read on the main thread: `load_desktop_state`
   parses only appended bytes and caps each catch-up read at 16 MiB per poll.
+  The `cost-scan` worker keeps its own ledgers (`transcripts._window_files`).
 - `_SINGLETON_LOCK_HANDLE` (module-level file handle) — not a `threading.Lock`;
   it is an OS-level file lock held via `msvcrt.locking` / `fcntl.flock` for
   the process lifetime. Python must not GC it, hence the module-level reference.
@@ -259,8 +264,8 @@ in `requirements.txt` (there is none).
 | `status.claude.com` | `pulse.py:_fetch_summary()` | HTTPS (urllib) | Optional — disable with `CC_AIO_MON_NO_PULSE=1` |
 | `api.anthropic.com/v1/messages` | `pulse.py:_ping_api()` | HTTPS (urllib) | Optional — same opt-out |
 | GitHub (`origin/main`) | `_rls_check_worker`, `update.py` | HTTPS via `git fetch` | Optional — disable with `CC_AIO_MON_NO_UPDATE_CHECK=1` |
-| `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`) | `transcripts.py:scan_transcript_stats()`, `_aggregate_session_cost()`, `list_desktop_sessions()`, `load_desktop_state()` | local file | Optional — token stats, cost breakdown and desktop app sessions |
-| `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) | `shared.read_fable_weekly()` | local file | Optional — FBL weekly pool; hidden when absent |
+| `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR/projects/`) | `transcripts.py:scan_transcript_stats()`, `_aggregate_session_cost()`, `list_desktop_sessions()`, `load_desktop_state()`, `transcript_costs()` | local file | Optional — token stats, cost breakdown, desktop app sessions and their TDY / WEK share |
+| `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) | `shared.read_fable_weekly()`, `read_account_limits()` | local file | Optional — FBL weekly pool; 5HL / 7DL of desktop app sessions; hidden when absent |
 | `claude` CLI | `statusline.py` (`run_fable_refresh`, detached) | subprocess (`claude -p`, experimental `get_usage` control request) | Optional — disable with `CC_AIO_MON_FABLE_REFRESH_SEC=0` |
 | `~/.claude/projects/<proj>/<session>/subagents/` | `transcripts.py:scan_subagents()` | local file | Optional — agents fan-out modal; derived from the session `transcript_path`, containment-checked |
 
@@ -309,7 +314,9 @@ flag. On Unix, no action needed.
 
 **Keyboard input** (`monitor.poll_key`): on Windows, uses `msvcrt.kbhit` +
 `msvcrt.getch`. On Unix, puts the terminal in cbreak mode via `termios` +
-`tty.setcbreak` and reads one character.
+`tty.setcbreak`, reads the waiting bytes with `os.read` into the module's own
+buffer and returns one key per call; `sys.stdin` is not used for reading because
+its buffer would hide the rest of an escape sequence from `select`.
 
 **Singleton lock** (`shared.acquire_singleton_lock`): on Windows, uses
 `msvcrt.locking(fd, LK_NBLCK, 1)`. On Unix, uses `fcntl.flock(fd, LOCK_EX | LOCK_NB)`.

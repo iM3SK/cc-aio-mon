@@ -70,10 +70,12 @@ If you add a new env var, add it here in the same commit.
   itself throttles usage-cache writes to one per minute); invalid or negative
   values fall back to the default
 - **Read by:** `shared.py` (`FABLE_REFRESH_SEC`), used by `statusline.py`
-  (`_maybe_refresh_fable`, `run_fable_refresh`) and by the FBL stale rule
+  (`_maybe_refresh_fable`, `run_fable_refresh`), by `monitor.py` for desktop
+  app sessions (`_refresh_desktop_limits`) and by the FBL stale rule
   (`shared.fable_display_state`)
 - **Effect:** how old Claude Code's cached usage data (`cachedUsageUtilization`
-  in `.claude.json`) may get before the statusline starts one detached
+  in `.claude.json`) may get before the statusline, or the monitor while a
+  desktop app session is on screen, starts one detached
   `statusline.py --refresh-fable` helper. This is an internal,
   version-dependent best-effort fallback: it sends a `get_usage` control
   request without a prompt to headless `claude -p`, with hooks disabled by the
@@ -117,12 +119,16 @@ If you add a new env var, add it here in the same commit.
 ### `CC_MON_DESKTOP_CTX`
 
 - **Type:** integer (tokens)
-- **Default:** `0` — the model's window from `transcripts._MODELS`
-  (`_model_context_window`: 1 000 000 for current models, 200 000 for
-  Haiku 4.5 and older), or 1 000 000 when the requested model carries `[1m]`
+- **Default:** `0` — the window Claude Code compacts at by default
+  (`transcripts._desktop_ctx_size`): 400 000 for models with a native 1M
+  window, 1 000 000 for them once a request is larger than 400 000; 200 000
+  for Opus 4.6, Sonnet 4.6 (1 000 000 when the requested model carries
+  `[1m]`), Haiku 4.5 and older
 - **Read by:** `transcripts.py` (`_env_float` → `_desktop_ctx_env`)
-- **Effect:** context-window size used for `CTX` of desktop app sessions,
-  which are read from the transcript and carry no window size.
+- **Effect:** window used for `CTX` of desktop app sessions, which are read
+  from the transcript and carry no window size. Set it to your size after
+  `/autocompact <size>` (for example `1000000`), or when Claude Code is older
+  than v2.1.334 and compacts at the full window.
 
 ---
 

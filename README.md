@@ -83,7 +83,7 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 - **Temp file IPC** — atomic JSON snapshots + JSONL history in `$TMPDIR/claude-aio-monitor/`. No sockets, no databases, no shared memory. Works across terminal sessions.
 - **Progress bars with configurable ranges** — BRN (default 0-10.0 $/min), CTR (default 0-10.0 %/min), CST (default 0-$1000) plus standard 0-100% bars for APR, CHR, CTX, 5HL, FBL, 7DL. Ceilings tunable via env vars (`CC_MON_BRN_MAX`, `CC_MON_CTR_MAX`, `CC_MON_CST_MAX`). Statusline 5HL/FBL/7DL segments also show a reset countdown (`→ 2h 15m`, `→ 6d 12h`) alongside the percentage.
 - **Smart warnings** — blinking alerts under the session line: `CTF <Nm` when the context would fill in under 30 minutes at the current context rate (CTR), and `BRN` when the burn rate exceeds `CLAUDE_WARN_BRN`.
-- **Cross-session cost tracking** — TDY (today) and WEK (rolling 7-day) aggregate cost across all active Claude Code sessions.
+- **Cross-session cost tracking** — TDY (today) and WEK (rolling 7-day) aggregate cost across all Claude Code sessions, in a terminal and in the desktop app.
 - **Token usage stats** — press `t` for a per-model token breakdown (In / Out / Calls, plus Cache Read and Cache Write rows when non-zero), session count, active days, streaks, longest session, and most active day. Reads `~/.claude/projects/` transcripts. Filterable by All Time / Last 7 Days / Last 30 Days. Initial loading and period changes run in the background so the modal remains responsive. Model bars and daily peak (PEAK) count all token types: input + output + cache_read + cache_write.
 - **Update manager** — press `u` to check for updates. Shows current vs remote version, new commits, changelog preview, and safety warnings. Press `a` to apply.
 <p align="center">
@@ -153,7 +153,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 | **7DL** | 7-day rate limit usage + reset countdown (`→ 6d 12h`) | 0-100% | statusline + dashboard |
 | **BRN** | Cost burn rate | 0-10.0 $/min (env: `CC_MON_BRN_MAX`) | statusline + dashboard |
 | **CTR** | Context consumption rate | 0-10.0 %/min (env: `CC_MON_CTR_MAX`) | dashboard |
-| **CTF** | Context-full warning: minutes until the context fills at the current CTR, shown under 30 min (`CTF <25m`) | — | dashboard |
+| **CTF** | Context-full warning: minutes until the context fills at the current CTR, shown under 30 min (`CTF <25m`) while the context grows; it ends 2 minutes after the last request | — | dashboard |
 | **CST** | Session cost | 0-$1000 (env: `CC_MON_CST_MAX`) | statusline + dashboard |
 | **TDY** | Today's cost (all sessions) | — | dashboard |
 | **WEK** | Rolling 7-day cost (all sessions) | — | dashboard |
@@ -177,7 +177,7 @@ Press `r` to force a refresh (resets the stale timer if new data has arrived), o
 
 Runs automatically on each Claude Code status update via stdin JSON. Outputs a single ANSI-colored line: PRJ (when enabled) │ Model │ EFF │ CTX │ CCH │ 5HL → countdown │ FBL → countdown │ 7DL → countdown │ CST │ BRN. Trailing segments drop when terminal is narrow (FBL drops before 7DL; CCH drops after BRN and CST, before FBL; EFF drops after CST, before PRJ; PRJ drops after EFF, before CCH). No background padding — CC notifications share the right side of the row. APR and CHR live only in the dashboard where the horizontal space isn't constrained.
 
-**FBL — Fable weekly pool.** The [Claude Code statusline protocol](https://code.claude.com/docs/en/statusline) supplies the 5-hour and 7-day limits (plus `spend_limit`) but no per-model weekly pool, so FBL is read from Claude Code's own, undocumented usage cache (`cachedUsageUtilization` in `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) — the data `/usage` shows. OAuth credentials are never read. The segment appears only when that cache holds a valid Fable bucket for the logged-in account; a copy older than 30 minutes (or twice the refresh interval, when that is longer) is shown dimmed with `~`, and one older than a day or past its reset is hidden. The internal, version-dependent refresher is best effort: it sends a `get_usage` control request without a prompt to a detached `claude -p`, with hooks disabled and session persistence disabled. It starts only from an existing valid Fable cache. If the cache is missing or you switch accounts, run `/usage` once to bootstrap it. Set `CC_AIO_MON_FABLE_REFRESH_SEC=0` to keep FBL read-only — see [CONFIGURATION.md](docs/CONFIGURATION.md).
+**FBL — Fable weekly pool.** The [Claude Code statusline protocol](https://code.claude.com/docs/en/statusline) supplies the 5-hour and 7-day limits (plus `spend_limit`) but no per-model weekly pool, so FBL is read from Claude Code's own, undocumented usage cache (`cachedUsageUtilization` in `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) — the data `/usage` shows. OAuth credentials are never read. The segment appears only when that cache holds a valid Fable bucket for the logged-in account; a copy older than 30 minutes (or twice the refresh interval, when that is longer) is shown dimmed with `~`, and one older than a day or past its reset is hidden. The internal, version-dependent refresher is best effort: it sends a `get_usage` control request without a prompt to a detached `claude -p`, with hooks disabled and session persistence disabled. The statusline starts it only from an existing valid Fable cache; if the cache is missing or you switch accounts, run `/usage` once to bootstrap it. The monitor starts it for desktop app sessions, also without a cache. Set `CC_AIO_MON_FABLE_REFRESH_SEC=0` to keep the cache read-only — see [CONFIGURATION.md](docs/CONFIGURATION.md).
 
 **PRJ — project.** Shows which project a session works in, so side-by-side sessions are easy to tell apart. Off by default: create `~/.claude/cc-aio-mon-projects.json` containing `{}` (or the same file in `$CLAUDE_CONFIG_DIR`) and the segment shows the name of the folder Claude Code was started in. The same file maps folders to labels and colors. Setup, every key, examples and troubleshooting: [docs/PROJECT-SEGMENT.md](docs/PROJECT-SEGMENT.md).
 
@@ -242,11 +242,14 @@ Every session is listed; the list scrolls to keep the cursor visible, with the h
 
 The Claude desktop app runs Claude Code without its terminal interface, so the `statusLine` command never runs and no snapshot reaches the temp directory. The monitor reads these sessions from their transcript instead and marks them `desktop app, estimated` (`est.` in a narrow terminal, where a long session name is cut with `…` so the tags stay visible):
 
-- **CST, BRN** — estimated from per-model token prices, counting each request once. TDY / WEK still sum CLI sessions only.
-- **CTX** — from the last request's input tokens, against the model's context window (1M for current models, 200K for Haiku 4.5 and older); set `CC_MON_DESKTOP_CTX` to override.
+- **CST, BRN** — estimated from per-model token prices, counting each request once, subagents included. A model without a known price uses Sonnet-tier rates and is marked `model price unknown`. When a session closes, Claude Code writes its own total to the transcript; CST takes over what that total holds beyond the listed requests.
+- **Subagents without a transcript** — a subagent transcript deleted while the monitor runs keeps its cost. One deleted earlier is not counted until Claude Code writes its total; CST then shows `N agent runs missing`.
+- **CTX** — from the last request's input tokens, against the window Claude Code compacts at: 400K for models with a native 1M window (1M once a request is larger than 400K), 200K for Opus 4.6, Sonnet 4.6 (1M with `[1m]`), Haiku 4.5 and older. After `/autocompact` with another size, set `CC_MON_DESKTOP_CTX` to it. Subagents do not count.
 - **Cost breakdown (`c`)** — the same per-request estimate as CST. Each request is counted once (Claude Code repeats its usage on every content-block record) and 1-hour cache writes are priced at 2× input.
-- **APR, LNS** — `n/a`; the transcript records no API time or line counts.
-- **5HL / 7DL** — shown only while a CLI session reports them (the limits are per account); otherwise `n/a`.
+- **APR** — from the request and response times of the main conversation, usually a few percent below Claude Code's own API time. `n/a` for transcripts of older Claude Code versions, which lack request times.
+- **LNS** — not shown; the transcript has no line counts.
+- **5HL / FBL / 7DL** — from Claude Code's usage cache, the data `/usage` shows, or from a CLI session when that is newer. While a desktop session is on screen, the monitor refreshes the cache every 5 minutes (see [FBL](#statusline)); this needs the `claude` command in `PATH`, signed in to the same account as the desktop app. A window the account does not report has no row; without any data the line reads `Rate limits: n/a (desktop app)`.
+- **TDY / WEK** — include these sessions, marked `est.`.
 
 `python3 monitor.py --list` prints desktop sessions after CLI sessions with their entrypoint tag.
 
@@ -291,8 +294,8 @@ The ranges apply to CTX, 5HL, FBL, 7DL and CTR in the statusline and the dashboa
 | `CC_MON_BRN_MAX` | `10.0` | dashboard | Burn rate bar ceiling ($/min). Set higher if your bar pins (24/7 Opus API). |
 | `CC_MON_CST_MAX` | `1000.0` | dashboard | Cost bar ceiling ($ per session). Raise for long-running API sessions. |
 | `CC_MON_CTR_MAX` | `10.0` | dashboard | Context change rate ceiling (%/min). |
-| `CC_MON_DESKTOP_CTX` | `0` (model window) | dashboard | Context-window size (tokens) for desktop app sessions. |
-| `CC_AIO_MON_FABLE_REFRESH_SEC` | `300` | statusline | FBL usage-cache refresh interval; `0` keeps FBL read-only |
+| `CC_MON_DESKTOP_CTX` | `0` (auto-compact window) | dashboard | Window (tokens) behind CTX of desktop app sessions; set it to your `/autocompact` size. |
+| `CC_AIO_MON_FABLE_REFRESH_SEC` | `300` | both | Usage-cache refresh interval (FBL; all limits of desktop app sessions); `0` keeps the cache read-only |
 | `CC_AIO_MON_REMOTE` | *(unset)* | dashboard + updater | Accepted `origin` URL for self-update (e.g. your fork) |
 | `CLAUDE_CONFIG_DIR` | *(unset)* | all | Claude Code config directory (transcripts and `.claude.json`); defaults to `~/.claude` and `~` |
 | `CC_AIO_MON_NO_UPDATE_CHECK` | *(unset)* | dashboard | Set to `1` to disable background release check |
@@ -316,7 +319,7 @@ export CLAUDE_STATUS_CRIT=90
 
 - State files: atomic write via `NamedTemporaryFile` + `os.replace()` (no partial reads)
 - History: append-only JSONL, written only after snapshot succeeds — keeps `.json` and `.jsonl` in sync
-- Auto-trimmed when file exceeds 1 MB (keeps last 1000 entries)
+- Auto-trimmed when file exceeds 1 MB (keeps the newest entries, up to 1000 and 512 KB, plus the first and last cost of the last 8 active days, so TDY and WEK stay exact)
 - Stale `.tmp` files older than 60 seconds cleaned up automatically
 - Dead sessions auto-purged: the `.json` snapshot after 48 hours, the `.jsonl` history 8 days after its last write
 - Session detection: files older than 30 minutes marked as stale unless Claude Code still has the session open — metrics dimmed, `Session Inactive (Nm)` header shown with minutes-since-last-update, last known values preserved (see [Session States](#session-states))
@@ -353,7 +356,7 @@ export CLAUDE_STATUS_CRIT=90
 
 - **Refresh between events** — the statusline runs only on Claude Code events (see [How It Works](#how-it-works)), so between them the dashboard shows the last reported values. Set `refreshInterval` in the `statusLine` block to refresh on a timer.
 - **Desktop app sessions are estimates** — see [Desktop app sessions](#desktop-app-sessions).
-- **Pricing drift** — model prices are hardcoded snapshots of Anthropic's published rates at release time. If Anthropic adjusts pricing, cost breakdown numbers drift until the next release. Cost breakdown stores explicit per-model per-1M-token rates; cache-read rates are roughly 0.1× and 5-minute cache writes 1.25× the model's input rate, 1-hour cache writes 2×. Current priced families: Fable (5 / 5.1 / 5.2), Mythos (5 / 5.1 / 5.2), Opus (4.1 / 4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5), Sonnet (4.5 / 4.6 / 5 / 5.5), Haiku (3.5 / 4.5 / 5.5). Cache-read rates are lower on Fable and Mythos 5.1 / 5.2 (0.025×), Opus 5.5 (0.05×), and Sonnet 5.5 (0.05×). Haiku 5.5 bills a prompt above 100K tokens at 5× its base rates. Fast mode (Fable and Mythos 5.2, Opus 5.5, Opus 5, Opus 4.8) applies the cache multipliers on top of its own rates.
+- **Pricing drift** — model prices are hardcoded snapshots of Anthropic's published rates at release time. If Anthropic adjusts pricing, cost breakdown numbers drift until the next release. Cost breakdown stores explicit per-model per-1M-token rates; cache-read rates are roughly 0.1× and 5-minute cache writes 1.25× the model's input rate, 1-hour cache writes 2×. Current priced families: Fable (5 / 5.1 / 5.2), Mythos (5 / 5.1 / 5.2), Opus (4 / 4.1 / 4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5 / 5.6), Sonnet (4 / 4.5 / 4.6 / 5 / 5.5 / 5.6), Haiku (3.5 / 4.5 / 5.5). Cache-read rates are lower on Fable and Mythos 5.1 / 5.2 (0.025×), Opus 5.5 / 5.6 (0.05×), and Sonnet 5.5 / 5.6 (0.05×). Haiku 5.5 bills a prompt above 100K tokens at 5× its base rates. A model missing from the list is priced at Sonnet-tier rates and marked `model price unknown`. Fast mode (Fable and Mythos 5.2, Opus 5.6, Opus 5.5, Opus 5, Opus 4.8) applies the cache multipliers on top of its own rates.
 - **Local timezone everywhere** — all timestamps (header clock, daily aggregation, rollback tags like `pre-update-YYYYMMDD-HHMMSS`, pulse JSONL entries) use the machine's local timezone, not UTC. If you ship temp-dir logs to a maintainer in a different zone, clock labels will not line up — report the date plus your TZ offset when filing an issue.
 
 ## Troubleshooting
@@ -440,7 +443,7 @@ This project is an **independent, community-maintained tool**. It is **not affil
 
 "Anthropic", "Claude", and "Claude Code" are trademarks of Anthropic, PBC — used here for descriptive purposes only (nominative fair use). No claim of partnership, endorsement, or association is made or implied.
 
-All source code is **original work** by the project contributors. No code was copied, decompiled, or derived from Anthropic's proprietary codebase. The tool interacts with Anthropic products through **publicly documented extension points** (Claude Code `statusLine` hook, `status.claude.com` public Statuspage API) and the user's own local files (`~/.claude/projects/` transcripts, `~/.claude.json`). One optional feature goes further: the FBL refresher reads Claude Code's undocumented `cachedUsageUtilization` cache and asks the user's own `claude` CLI for an update through its experimental `get_usage` control request (disable with `CC_AIO_MON_FABLE_REFRESH_SEC=0`). No reverse engineering, traffic interception, authentication bypass, or rate-limit circumvention was performed.
+All source code is **original work** by the project contributors. No code was copied, decompiled, or derived from Anthropic's proprietary codebase. The tool interacts with Anthropic products through **publicly documented extension points** (Claude Code `statusLine` hook, `status.claude.com` public Statuspage API) and the user's own local files (`~/.claude/projects/` transcripts, `~/.claude.json`). One optional feature goes further: the usage refresher (FBL, limits of desktop app sessions) reads Claude Code's undocumented `cachedUsageUtilization` cache and asks the user's own `claude` CLI for an update through its experimental `get_usage` control request (disable with `CC_AIO_MON_FABLE_REFRESH_SEC=0`). No reverse engineering, traffic interception, authentication bypass, or rate-limit circumvention was performed.
 
 This tool **does not modify, patch, or alter** Claude Code or any Anthropic service — it observes data the user's own Claude Code installation writes or emits.
 
