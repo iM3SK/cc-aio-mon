@@ -1510,7 +1510,7 @@ class TestRenderStats(unittest.TestCase):
         scan_transcript_stats("all", ttl=0)
         buf = render_stats(80, 24, "all")
         plain = _ANSI_RE.sub("", "\n".join(buf))
-        self.assertIn("No transcript data", plain)
+        self.assertIn("No transcripts in", plain)
 
     def test_with_data_shows_model(self):
         import json
@@ -1726,7 +1726,7 @@ class TestStatsLoadingRegression(unittest.TestCase):
                         self.assertTrue(started.wait(1))
                         self.assertNotEqual(callers, [threading.get_ident()])
                         self.assertIn("Loading", plain)
-                        self.assertNotIn("No transcript data", plain)
+                        self.assertNotIn("No transcripts in", plain)
                     finally:
                         release.set()
                         worker = monitor._stats_scan_thread
@@ -1763,7 +1763,7 @@ class TestStatsLoadingRegression(unittest.TestCase):
                 release.set()
                 monitor._stats_scan_thread.join(2)
             plain = _ANSI_RE.sub("", "\n".join(render_stats(80, 24, "all")))
-            self.assertIn("No transcript data", plain)
+            self.assertIn("No transcripts in", plain)
             self.assertEqual(scanner.call_count, 1)
             render_stats(80, 24, "7d")
             monitor._stats_scan_thread.join(2)

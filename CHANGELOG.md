@@ -22,6 +22,7 @@
 - **Last 7 and 30 days are whole calendar days** in token stats.
 
 **Dashboard:**
+- **Long lines wrap in a narrow window** on every screen instead of being cut.
 - **A low window hides the least important rows first.** The session cost stays
   and the footer says how many rows are hidden.
 - **Token stats bars start in the same column** when Fable is among the models.
@@ -71,7 +72,7 @@
 - README, setup guides, security policy and the file contract match the program.
   Turning off all network traffic also needs `CC_AIO_MON_FABLE_REFRESH_SEC=0`.
 
-**Tests:** 1259 passing (+126).
+**Tests:** 1260 passing (+127).
 
 ## v1.21.5 — 2026-12-25
 

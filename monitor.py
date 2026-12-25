@@ -1136,7 +1136,7 @@ def _scroll_indicator(off, vis, total):
             f"   ↑↓/jk · PgUp/Dn · Home/End{R}")
 
 
-def _window_buf(buf, rows, header_n=_MODAL_HEADER_LINES):
+def _window_buf(buf, rows, header_n=_MODAL_HEADER_LINES, cols=None):
     """Fit a modal buffer to terminal height WITH vertical scrolling.
 
     Replaces clip-from-bottom on modals: keeps the first ``header_n`` lines
@@ -1144,9 +1144,12 @@ def _window_buf(buf, rows, header_n=_MODAL_HEADER_LINES):
     scrolls only the body at the module-level ``_modal_scroll`` offset (clamped
     here so the key handler can blindly inc/dec it), and appends a proportional
     scroll-bar indicator. Buffers that already fit are returned unchanged.
+    With ``cols``, a line wider than the terminal is wrapped first.
     Modifies ``buf`` in place and returns it.
     """
     global _modal_scroll
+    if cols:
+        buf[:] = [part for line in buf for part in _wrap_ansi(line, cols)]
     try:
         rows = int(rows)
     except (TypeError, ValueError):
@@ -1628,7 +1631,7 @@ def render_legend(cols, rows):
     buf.append(_close_hint())
 
     buf[:] = [part for ln in buf for part in _wrap_ansi(ln, SW)]
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -1930,7 +1933,7 @@ def render_cost_breakdown(data, hist, cols, rows):
     buf.append(sep(SW))
     buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2153,7 +2156,7 @@ def render_pulse_modal(cols, rows):
     buf.append(f"{C_MUT}{footer[:SW]}{R}")
     buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2184,7 +2187,7 @@ def render_menu(cols, rows):
     buf.append(sep(SW))
     buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2541,7 +2544,7 @@ def render_update_modal(cols, rows):
         buf.extend(["", *_wrap_ansi(text, SW)])
     buf.extend([sep(SW), *footer, _close_hint()])
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2665,14 +2668,14 @@ def render_stats(cols, rows, period="all"):
         elif cached.get("error"):
             buf.append(f"{C_YEL}Unable to load token stats. Retrying shortly.{R}")
         else:
-            buf.append(f"{C_MUT}No transcript data found in ~/.claude/projects/{R}")
+            buf.append(f"{C_MUT}No transcripts in ~/.claude/projects/{R}")
             buf.append(f"{C_MUT}(stats appear after at least one CC session){R}")
         if overview.get("skipped_large"):
             buf.append(_skipped_large_line(overview["skipped_large"]))
         buf.append(sep(SW))
         buf.append(f"{C_DIM}[{R}{C_LABEL}1{R}{C_DIM}]{C_MUT}all [{R}{C_WHT}2{R}{C_DIM}]{C_MUT}7d [{R}{C_WHT}3{R}{C_DIM}]{C_MUT}30d{R}")
         buf.append(_close_hint())
-        _window_buf(buf, rows)
+        _window_buf(buf, rows, cols=SW)
         return buf
 
     # -- Overview section --
@@ -2757,7 +2760,7 @@ def render_stats(cols, rows, period="all"):
     buf.append(f"{C_DIM}[{R}{C_LABEL}1{R}{C_DIM}]{C_MUT}all [{R}{C_WHT}2{R}{C_DIM}]{C_MUT}7d [{R}{C_WHT}3{R}{C_DIM}]{C_MUT}30d{R}")
     buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2852,14 +2855,14 @@ def render_agents(data, cols, rows, active_only=False):
             buf.append(f"{C_MUT}Scanning subagents…{R}")
             buf.append(sep(SW))
             buf.append(_close_hint())
-            _window_buf(buf, rows)
+            _window_buf(buf, rows, cols=SW)
             return buf
     if not info or not info["total"]:
         buf.append(f"{C_MUT}No subagents for this session.{R}")
-        buf.append(f"{C_MUT}(populated when Task or Workflow agents run){R}")
+        buf.append(f"{C_MUT}(filled by Task and Workflow agents){R}")
         buf.append(sep(SW))
         buf.append(_close_hint())
-        _window_buf(buf, rows)
+        _window_buf(buf, rows, cols=SW)
         return buf
 
     buf.append(
@@ -2896,7 +2899,7 @@ def render_agents(data, cols, rows, active_only=False):
     buf.append(sep(SW))
     filt = f"{C_WHT}all{R}{C_MUT}/active" if not active_only else f"{C_MUT}all/{R}{C_WHT}active{R}"
     buf.extend(_pack_items([f"{_hk('f')} {filt}{R}", _close_hint()], SW, gap="   "))
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2996,9 +2999,9 @@ def render_picker(sessions, cols, rows, desktop=None, selected=None, loading=Fal
     idx = 0
     sections = (
         ("CLI SESSIONS", "", _picker_order(sessions),
-         "No CLI session. Run claude in a terminal."),
+         "No CLI session. Start one with claude."),
         ("DESKTOP APP SESSIONS", "estimated from transcripts", _picker_order(desktop),
-         "No desktop app session in the last 48 h."),
+         "No desktop app session within 48 h."),
     )
     for n, (title, note, group, empty) in enumerate(sections):
         if n:

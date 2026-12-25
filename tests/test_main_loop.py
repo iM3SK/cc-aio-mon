@@ -359,14 +359,16 @@ class TestUnixTerminal(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
 
     def _read_until(self, fd, marker, timeout=10):
+        """Wait for the marker; what came after it stays for the next call."""
         import select
-        seen = b""
+        seen = getattr(self, "_unread", b"")
         deadline = time.monotonic() + timeout
         while marker not in seen:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([fd], [], [], left)[0]:
                 self.fail(f"{marker!r} not seen in {seen[-200:]!r}")
             seen += os.read(fd, 65536)
+        self._unread = seen.split(marker, 1)[1]
 
 
 class TestCrashHook(unittest.TestCase):
@@ -515,6 +517,41 @@ class TestScreens(unittest.TestCase):
             self.assertIn("quit", _ANSI_RE.sub("", "\n".join(footer)))
             for line in footer:
                 self.assertLessEqual(monitor._vis_width(line), 34, line)
+
+    def test_every_screen_fits_40_columns(self):
+        now = time.time()
+        rows = [{"id": "s1", "model": "Opus 5.6", "session_name": "A very long session name that goes on",
+                 "cwd": "", "stale": True, "mtime": now, "origin": "desk"}]
+        agents = {"active": 1, "total": 300, "total_tokens": 9_999_999_999, "not_shown": 44, "agents": [
+            {"id": "a" * 17, "label": "general-purpose", "tokens": 999_999_999, "tool": "mcp__long__tool",
+             "active": True, "mtime": now}]}
+        data = _full_data(session_id="s1", session_name="A very long session name that goes on")
+        with tempfile.TemporaryDirectory() as td, \
+             patch("monitor.transcripts._subagents_dir_for", return_value=pathlib.Path(td)), \
+             patch("monitor._subagents_refresh_async"), \
+             patch.dict(monitor.transcripts._subagents_cache, {td: {"t": time.monotonic(), "data": agents}}):
+            screens = {"agents": monitor.render_agents({"transcript_path": "x"}, 40, 60)}
+        self.assertIn("general-purpos", self._plain(screens["agents"]))
+        with patch("monitor.cached_cross_session_costs", return_value=(1.0, 2.0)):
+            screens["dashboard"] = monitor.render_frame(data, [], 40, 60)
+        screens.update({
+            "no agents": monitor.render_agents({}, 40, 60),
+            "picker": monitor.render_picker(rows, 40, 60, desktop=rows),
+            "empty CLI list": monitor.render_picker([], 40, 60, desktop=rows),
+            "empty desktop list": monitor.render_picker(rows, 40, 60),
+            "nothing": monitor.render_picker([], 40, 60),
+            "loading": monitor.render_picker([], 40, 60, loading=True),
+            "menu": monitor.render_menu(40, 60),
+            "legend": monitor.render_legend(40, 400),
+            "update": monitor.render_update_modal(40, 60),
+            "pulse": monitor.render_pulse_modal(40, 60),
+            "stats": monitor.render_stats(40, 60, "all"),
+            "cost": monitor.render_cost_breakdown(data, [], 40, 90),
+        })
+        for name, buf in screens.items():
+            wide = [_ANSI_RE.sub("", line) for line in buf if monitor._vis_width(line) > 40]
+            with self.subTest(screen=name):
+                self.assertEqual(wide, [])
 
     def test_failed_update_is_shown_in_full_whatever_the_check_says(self):
         text = "Update failed: git fast-forward failed. Recover with: git reset --hard " + "a" * 40
