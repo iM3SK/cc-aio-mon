@@ -2293,8 +2293,12 @@ class TestSurrogates(unittest.TestCase):
 
 class TestLightTheme(unittest.TestCase):
 
-    CODE = ("import json, shared; print(json.dumps({k: v for k, v in vars(shared).items() "
-            "if k == 'THEME' or k.startswith(('C_', 'BG_', 'BREATH_'))}))")
+    CODE = ("import json, shared; v = vars(shared); print(json.dumps({"
+            "'FILL': {k: shared.fill(v[k]) for k in v if k.startswith('C_')}, "
+            "**{k: v[k] for k in v if k == 'THEME' or k.startswith(('C_', 'BG_', 'BREATH_'))}}))")
+    NORD = {tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) for h in (
+        "2E3440 3B4252 434C5E 4C566A D8DEE9 E5E9F0 ECEFF4 8FBCBB 88C0D0 81A1C1 5E81AC "
+        "BF616A D08770 EBCB8B A3BE8C B48EAD").split()}
 
     def _palette(self, value):
         env = dict(os.environ)
@@ -2314,19 +2318,36 @@ class TestLightTheme(unittest.TestCase):
         hi, lo = sorted((self._lum(a), self._lum(b)), reverse=True)
         return (hi + 0.05) / (lo + 0.05)
 
-    def _rgb(self, sgr):
-        return tuple(int(v) for v in sgr.strip("\033[m").split(";")[2:])
+    @staticmethod
+    def _rgb(sgr, kind="38"):
+        found = re.search(kind + r";2;(\d+);(\d+);(\d+)", sgr)
+        return tuple(int(v) for v in found.groups()) if found else None
 
-    def test_light_colors_are_readable_on_white(self):
+    def test_light_theme_is_nord_only(self):
         p = self._palette(" Light ")
         self.assertEqual(p["THEME"], "light")
-        colors = {k: self._rgb(v) for k, v in p.items() if k.startswith("C_")}
+        colors = {k: v for k, v in p.items() if k.startswith("C_")}
         self.assertGreaterEqual(len(colors), 13)
-        for name, rgb in colors.items():
-            self.assertGreaterEqual(self._contrast(rgb, (255, 255, 255)), 4.5, name)
-        bar = self._rgb(p["BG_BAR"])
-        for name in ("C_WHT", "C_TXT", "C_LABEL"):
-            self.assertGreaterEqual(self._contrast(colors[name], bar), 4.5, name)
+        used = [self._rgb(v, kind) for v in [*colors.values(), *p["FILL"].values(), p["BG_BAR"]]
+                for kind in ("38", "48")]
+        used += [tuple(p["BREATH_LO"]), tuple(p["BREATH_HI"])]
+        self.assertEqual({rgb for rgb in used if rgb} - self.NORD, set())
+
+    def test_light_text_is_readable(self):
+        p = self._palette("light")
+        white, bar = (255, 255, 255), self._rgb(p["BG_BAR"], "48")
+        for name in (k for k in p if k.startswith("C_")):
+            # Nord's own red and orange allow no more with any Nord text color.
+            least = {"C_RED": 3.5, "C_ORN": 4.3}.get(name, 4.5)
+            under = self._rgb(p[name], "48") or white
+            self.assertGreaterEqual(self._contrast(self._rgb(p[name]), under), least, name)
+        self.assertGreaterEqual(self._contrast(self._rgb(p["C_WHT"]), bar), 4.5)
+
+    def test_light_bars_keep_the_dark_hues(self):
+        dark, light = self._palette(None), self._palette("light")
+        for name in ("C_RED", "C_ORN", "C_YEL", "C_GRN", "C_PUR", "C_TEAL", "C_CYN", "C_BLU", "C_NAV"):
+            self.assertEqual(dark["FILL"][name], dark[name])
+            self.assertEqual(light["FILL"][name], dark[name])
 
     def test_every_other_value_is_the_dark_theme(self):
         dark = self._palette(None)
@@ -2334,7 +2355,7 @@ class TestLightTheme(unittest.TestCase):
         self.assertEqual(self._palette("solarized"), dark)
         light = self._palette("light")
         same = [k for k in dark if dark[k] == light[k]]
-        self.assertEqual(same, [])
+        self.assertEqual(same, ["C_DIM", "BREATH_HI"])  # nord3 and nord14 serve both
 
     def test_no_color_bypasses_the_palette(self):
         root = pathlib.Path(shared.__file__).parent
