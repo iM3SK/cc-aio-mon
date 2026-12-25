@@ -33,13 +33,13 @@ https://github.com/user-attachments/assets/9309ef86-4ac7-4560-86df-d837339a0969
 | **IPC** | Atomic JSON snapshots + JSONL history in `$TMPDIR/claude-aio-monitor/` — no sockets, no databases |
 
 <p align="center">
-  <a href="screenshots/cc-aio-mon-dashboard.png"><img src="screenshots/cc-aio-mon-dashboard.png" alt="CC AIO MON — fullscreen TUI dashboard for a working Claude Code session: model, effort and permission mode under the title, a CTF context-full warning, then API ratio, cache hit rate, context window, 5-hour and 7-day rate limits with reset countdowns, burn rate, context rate and cost"></a><br>
-  <sub><b>Fullscreen dashboard</b> — context window, API ratio, cache hit rate, rate limits, burn rate and cross-session cost at a glance. Shown here for a Claude Code session at work, with the <code>CTF</code> warning blinking under the session line.</sub>
+  <a href="screenshots/cc-aio-mon-dashboard.png"><img src="screenshots/cc-aio-mon-dashboard.png" alt="CC AIO MON — fullscreen TUI dashboard for a working Claude Code session: model, effort and permission mode under the title, a CTF context-full warning, then API ratio, cache hit rate, context window, 5-hour, Fable and 7-day rate limits with reset countdowns, burn rate, context rate and cost"></a><br>
+  <sub><b>Fullscreen dashboard</b> — context window, API ratio, cache hit rate, rate limits, burn rate and cross-session cost at a glance. Shown here for a Claude Code session at work, with the <code>CTF</code> warning blinking under the session line. The sessions in all screenshots on this page are sample data.</sub>
 </p>
 
 <p align="center">
-  <a href="screenshots/cc-aio-mon-statusline.png"><img src="screenshots/cc-aio-mon-statusline.png" alt="CC AIO MON — statusline under the Claude Code prompt during work, showing Model, CTX, 5HL and 7DL with reset countdowns, CST and the BRN burn rate"></a><br>
-  <sub><b>Statusline</b> — a single-line status bar (model, context, rate limits, cost, burn) for your Claude Code prompt.</sub>
+  <a href="screenshots/cc-aio-mon-statusline.png"><img src="screenshots/cc-aio-mon-statusline.png" alt="CC AIO MON — statusline showing the model, EFF effort level, CTX, 5HL, FBL and 7DL with reset countdowns, CST and the BRN burn rate"></a><br>
+  <sub><b>Statusline</b> — a single-line status bar (model, effort, context, rate limits, cost, burn) for your Claude Code prompt.</sub>
 </p>
 
 ## Why CC AIO MON?
@@ -116,7 +116,7 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 - **Menu modal** — press `m` to open the navigation hub. Quick access to all features: refresh, session switch, legend, token stats, agents fan-out, cost breakdown, Anthropic Pulse, update manager.
 - **Agents fan-out** — press `a` for a live view of the subagents / Workflow agents spawned by the watched session: active/total count, summed token usage, and a per-agent list (id, tokens, last tool) sorted by recency, refreshed while the modal is open. Press `f` to toggle an **active-only** filter that hides idle agents (a non-destructive "clear board" — nothing on disk is touched). Reads each agent's transcript under `~/.claude/projects/<proj>/<session>/subagents/agent-*.jsonl` (lazy, TTL-cached, containment-checked). When a Task or Workflow fans out across dozens of agents, you can see it happen in real time.
 <p align="center">
-  <a href="screenshots/cc-aio-mon-agents.png"><img src="screenshots/cc-aio-mon-agents.png" alt="CC AIO MON — agents fan-out modal showing 3 active of 3 agents, summed token usage, and a per-agent list with token counts and last tool"></a><br>
+  <a href="screenshots/cc-aio-mon-agents.png"><img src="screenshots/cc-aio-mon-agents.png" alt="CC AIO MON — agents fan-out modal showing 3 active of 4 agents, summed token usage, and a per-agent list with token counts and last tool"></a><br>
   <sub><b>Agents fan-out</b> (<code>a</code>) — live subagent / Workflow view: active/total, summed tokens, per-agent tokens and last tool.</sub>
 </p>
 - **Cost breakdown** — press `c` for two scopes: **LAST REQUEST (est.)** shows last-message token costs from `current_usage`; **SESSION BREAKDOWN (est.)** aggregates the entire session from transcript JSONL with per-record model pricing and reconciliation against server-reported CST (warn tag if delta >15%). CST displays `0.00 $` for a reported zero and `n/a` for missing or invalid data. The detail explains missing usage or an unavailable transcript estimate, and shows the estimate total even without a reported CST. Also shows cache savings percentage and burn rate over time bars. When non-zero, **WSR / WFR** rows surface server-side tool calls (`web_search_requests` / `web_fetch_requests` from `usage.server_tool_use`) and **TIE / T5M** rows split cache-creation tokens between the 1-hour and 5-minute ephemeral TTLs.
@@ -129,6 +129,11 @@ Optional first step: run `check-requirements.ps1` (Windows) or `check-requiremen
 ## Session States
 
 The dashboard distinguishes **active** and **inactive** sessions. An active session receives fresh JSON snapshots from `statusline.py` on every Claude Code event. When no update arrives for more than 30 minutes and Claude Code no longer has the session open (no entry with a running process in its `~/.claude/sessions/` registry), `monitor.py` marks the session as stale: the header switches to `Session Inactive`, the time-since-last-update is shown in parentheses (e.g. `(617m)`), and every metric is rendered in the dimmed variant of its color. Last known values are preserved — nothing is zeroed out — so you can still see where the session left off (context used, cost accumulated, rate-limit buckets, burn rate at time of freeze).
+
+<p align="center">
+  <a href="screenshots/cc-aio-mon-inactive.png"><img src="screenshots/cc-aio-mon-inactive.png" alt="CC AIO MON — dashboard of an inactive session: a Session Inactive header with the minutes since the last update and every metric dimmed at its last known value"></a><br>
+  <sub><b>Inactive session</b> — the header shows the time since the last update; the last known values stay, dimmed.</sub>
+</p>
 
 <p align="center">
   <a href="screenshots/cc-aio-mon-picker.png"><img src="screenshots/cc-aio-mon-picker.png" alt="CC AIO MON — session picker with CLI SESSIONS and DESKTOP APP SESSIONS sections, a cursor, model codes, a desk tag, and live and stale tags"></a><br>
@@ -241,6 +246,11 @@ Every session is listed; the list scrolls to keep the cursor visible, with the h
 ### Desktop app sessions
 
 The Claude desktop app runs Claude Code without its terminal interface, so the `statusLine` command never runs and no snapshot reaches the temp directory. The monitor reads these sessions from their transcript instead and marks them `desktop app, estimated` (`est.` in a narrow terminal, where a long session name is cut with `…` so the tags stay visible):
+
+<p align="center">
+  <a href="screenshots/cc-aio-mon-desktop.png"><img src="screenshots/cc-aio-mon-desktop.png" alt="CC AIO MON — dashboard of a Claude desktop app session, with est. tags next to the session name, API time and cost"></a><br>
+  <sub><b>Desktop app session</b> — the same dashboard, estimated from the transcript and tagged <code>est.</code></sub>
+</p>
 
 - **CST, BRN** — estimated from per-model token prices, counting each request once, subagents included. A model without a known price uses Sonnet-tier rates and is marked `model price unknown`. When a session closes, Claude Code writes its own total to the transcript; CST takes over what that total holds beyond the listed requests.
 - **Subagents without a transcript** — a subagent transcript deleted while the monitor runs keeps its cost. One deleted earlier is not counted until Claude Code writes its total; CST then shows `N agent runs missing`.
