@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
 from unittest.mock import patch, MagicMock
 
 import shared
@@ -491,7 +492,7 @@ class TestCalcRates(unittest.TestCase):
         ]
         brn, ctr = calc_rates(hist)
         self.assertAlmostEqual(brn, 0.06, places=5)
-        self.assertAlmostEqual(ctr, 20.0, places=5)
+        self.assertIsNone(ctr)  # one percentage reading gives no rate
 
 
 # ---------------------------------------------------------------------------
@@ -3150,7 +3151,7 @@ class TestNarrowKeyHints(unittest.TestCase):
         narrow = self._plain(_m.render_legend(44, 400))
         joined = " ".join(" ".join(narrow).split())
         for phrase in ("other tags name the Claude Code entrypoint",
-                       "aggregated from transcript",
+                       "incl. subagents, from transcripts",
                        "(narrow: est.)"):
             self.assertIn(phrase, " ".join(wide.split()))
             self.assertIn(phrase, joined)
@@ -3386,16 +3387,40 @@ class TestGetPricing(unittest.TestCase):
     # --- Short-ID fallbacks must not fall back to _DEFAULT_PRICING (F-11) ---
     def test_short_id_haiku_has_real_pricing(self):
         p = _get_pricing("haiku")
-        self.assertEqual((p["input"], p["output"]), (1.0, 5.0))
+        self.assertEqual((p["input"], p["output"]), (0.10, 0.50))
         self.assertNotEqual(p, _DEFAULT_PRICING)
 
     def test_short_id_sonnet_has_real_pricing(self):
         p = _get_pricing("sonnet")
-        self.assertEqual((p["input"], p["output"]), (3.0, 15.0))
+        self.assertEqual((p["input"], p["output"]), (2.0, 10.0))
 
     def test_short_id_opus_has_real_pricing(self):
         p = _get_pricing("opus")
-        self.assertEqual((p["input"], p["output"]), (5.0, 25.0))
+        self.assertEqual((p["input"], p["output"]), (4.0, 20.0))
+
+    def test_short_ids_match_current_release(self):
+        for alias, current in (("opus", "claude-opus-5-6"), ("sonnet", "claude-sonnet-5-6"),
+                               ("haiku", "claude-haiku-5-5"), ("fable", "claude-fable-5-2"),
+                               ("mythos", "claude-mythos-5-2")):
+            for speed, prompt in ((None, 1), ("fast", 1), (None, 150_000)):
+                self.assertEqual(_get_pricing(alias, speed, prompt), _get_pricing(current, speed, prompt), alias)
+
+    def test_opus_56_and_sonnet_56(self):
+        self.assertEqual(self._rates("claude-opus-5-6[1m]"), (4.0, 20.0, 0.20, 5.00))
+        self.assertEqual(self._rates("claude-opus-5-6", "fast"), (8.0, 40.0, 0.40, 10.00))
+        self.assertEqual(self._rates("claude-sonnet-5-6"), (2.0, 10.0, 0.10, 2.50))
+        self.assertEqual(self._rates("claude-sonnet-5-6", "fast"), (2.0, 10.0, 0.10, 2.50))
+        self.assertEqual(monitor._model_code("claude-opus-5-6"), ("OP", "5.6"))
+        self.assertEqual(transcripts._model_label("claude-sonnet-5-6"), "Sonnet 5.6")
+
+    def test_retired_opus_4_dated_id(self):
+        self.assertEqual(self._rates("claude-opus-4-20250514"), (15.0, 75.0, 1.50, 18.75))
+
+    def test_has_price(self):
+        for mid in ("claude-opus-5-6", "claude-haiku-4-5-20251001", "opus", "claude-opus-4-6[1m]"):
+            self.assertTrue(transcripts.has_price(mid), mid)
+        for mid in ("claude-future-99", "", None):
+            self.assertFalse(transcripts.has_price(mid), mid)
 
     # --- Fast mode (speed="fast") selects premium rates where defined ---
     def test_fast_opus_55(self):
@@ -5085,39 +5110,53 @@ class TestPollKeyEscape(unittest.TestCase):
         import monitor
         if not monitor.IS_WIN:
             monitor._esc_buf[0] = ""  # isolate from any leftover partial seq
+            monitor._key_buf[0] = ""
+            monitor._key_decoder.reset()
 
     def _poll_with(self, seq):
-        import monitor
-        from unittest.mock import patch
-        reads = iter(seq)
-        calls = {"n": 0}
-
-        def selecting(rlist, wlist, xlist, timeout=0):
-            calls["n"] += 1
-            return ([sys.stdin], [], []) if calls["n"] <= len(seq) else ([], [], [])
-
-        with patch.object(monitor.select, "select", side_effect=selecting), \
-             patch.object(sys.stdin, "read", side_effect=lambda n=1: next(reads)):
-            return monitor.poll_key()
+        return self._poll_calls([seq])[0]
 
     def _poll_calls(self, chunks):
-        """Feed bytes across multiple poll_key() calls (one chunk per call) to
-        simulate a sequence split over reads. Returns the list of results."""
+        """Write each chunk to a real pipe standing in for the terminal and call
+        poll_key() once per chunk. Returns the list of results."""
         import monitor
         from unittest.mock import patch
+        r, w = os.pipe()
         out = []
-        for chunk in chunks:
-            reads = iter(chunk)
-            calls = {"n": 0}
-
-            def selecting(rlist, wlist, xlist, timeout=0, _c=calls, _ch=chunk):
-                _c["n"] += 1
-                return ([sys.stdin], [], []) if _c["n"] <= len(_ch) else ([], [], [])
-
-            with patch.object(monitor.select, "select", side_effect=selecting), \
-                 patch.object(sys.stdin, "read", side_effect=lambda n=1, _r=reads: next(_r)):
-                out.append(monitor.poll_key())
+        try:
+            with os.fdopen(r, "r", encoding="utf-8") as stdin, patch.object(sys, "stdin", stdin):
+                for chunk in chunks:
+                    if chunk:
+                        os.write(w, "".join(chunk).encode("utf-8"))
+                    out.append(monitor.poll_key())
+        finally:
+            os.close(w)
         return out
+
+    def test_keys_waiting_together_come_one_per_call(self):
+        # Everything the terminal delivered at once must come out without
+        # another key press: arrows, plain keys and a multi-byte character.
+        import monitor
+        if monitor.IS_WIN:
+            self.skipTest("Unix poll_key only")
+        self.assertEqual(self._poll_calls([list("\x1b[B\x1b[Ajľ\r"), "", "", "", "", ""]),
+                         ["<DOWN>", "<UP>", "j", "ľ", "\r", None])
+
+    def test_multibyte_character_split_across_reads(self):
+        import monitor
+        if monitor.IS_WIN:
+            self.skipTest("Unix poll_key only")
+        from unittest.mock import patch
+        r, w = os.pipe()
+        try:
+            with os.fdopen(r, "r", encoding="utf-8") as stdin, patch.object(sys, "stdin", stdin):
+                raw = "ľ".encode("utf-8")
+                os.write(w, raw[:1])
+                self.assertIsNone(monitor.poll_key())
+                os.write(w, raw[1:])
+                self.assertEqual(monitor.poll_key(), "ľ")
+        finally:
+            os.close(w)
 
     def test_split_sequence_never_leaks_raw_bytes(self):
         # ESC, then '[', then 'A' arriving in three separate poll_key() calls
@@ -5195,11 +5234,7 @@ class TestPollKeyEscape(unittest.TestCase):
         import monitor
         if monitor.IS_WIN:
             self.skipTest("Unix poll_key only")
-        from unittest.mock import patch
-        with patch.object(monitor.select, "select",
-                          side_effect=lambda *a, **k: ([sys.stdin], [], [])), \
-             patch.object(sys.stdin, "read", side_effect=lambda n=1: "q"):
-            self.assertEqual(monitor.poll_key(), "q")
+        self.assertEqual(self._poll_with(["q"]), "q")
 
 
 class TestAuditFixesV1130(unittest.TestCase):
@@ -5605,8 +5640,8 @@ class TestDesktopSessions(unittest.TestCase):
         self.assertAlmostEqual(data["cost"]["total_cost_usd"], expected)
         self.assertEqual(len(hist), 2)
         cw = data["context_window"]
-        self.assertEqual(cw["context_window_size"], 1_000_000)  # Opus 5.5
-        self.assertAlmostEqual(cw["used_percentage"], 80_005 / 1_000_000 * 100)
+        self.assertEqual(cw["context_window_size"], 400_000)  # Opus 5.5: auto-compact window
+        self.assertAlmostEqual(cw["used_percentage"], 80_005 / 400_000 * 100)
         self.assertEqual(cw["current_usage"]["output_tokens"], 500)
         # total_* follow the statusline meaning: current context, not session sums
         self.assertEqual(cw["total_input_tokens"], 80_005)
@@ -5651,11 +5686,106 @@ class TestDesktopSessions(unittest.TestCase):
         data, _ = transcripts.load_desktop_state("desk-1", str(p))
         self.assertIs(transcripts._aggregate_session_cost(data), data["_session_cost"])
 
+    def test_window_is_the_auto_compact_window(self):
+        f = transcripts._desktop_ctx_size
+        plain, long = {"requested": ""}, {"requested": "claude-x[1m]"}
+        self.assertEqual(f(plain, "claude-opus-5-6", 399_000), 400_000)
+        self.assertEqual(f(long, "claude-opus-5-6", 399_000), 400_000)   # native 1M: same window
+        self.assertEqual(f(plain, "claude-opus-5-6", 400_001), 1_000_000)  # runs past 400K
+        self.assertEqual(f(plain, "claude-future-9", 1), 400_000)
+        self.assertEqual(f(plain, "claude-opus-4-6", 1), 200_000)
+        self.assertEqual(f(long, "claude-opus-4-6", 1), 1_000_000)
+        self.assertEqual(f(plain, "claude-sonnet-4-6", 1), 200_000)
+
+    def test_context_warning_reachable_before_compaction(self):
+        # Compaction runs at about 367K tokens: the red threshold must come first.
+        p = self._write("desk-6", [_desk_assistant(
+            "m1", "2026-11-13T20:00:00.000Z", input_tokens=1, cache_read_input_tokens=330_000)])
+        data, _ = transcripts.load_desktop_state("desk-6", str(p))
+        self.assertGreaterEqual(data["context_window"]["used_percentage"], shared.CRIT_PCT)
+
+    def _agent(self, sid, name, *lines):
+        d = self.proj / sid / "subagents" / pathlib.PurePath(name).parent
+        d.mkdir(parents=True, exist_ok=True)
+        f = self.proj / sid / "subagents" / name
+        f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return f
+
+    def test_subagents_count_in_cost_not_in_context(self):
+        p = self._basic()
+        alone, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self._agent("desk-1", "agent-a.jsonl",
+                    _desk_assistant("m1", "2026-11-13T20:00:00.000Z", input_tokens=9),  # parent's request repeated
+                    _desk_assistant("s1", "2026-11-13T20:02:00.000Z", input_tokens=350_000, output_tokens=1_000))
+        self._agent("desk-1", "workflows/w1/agent-b.jsonl",
+                    _desk_assistant("s2", "2026-11-13T20:09:00.000Z", model="claude-haiku-5-5", output_tokens=2_000_000))
+        self._agent("desk-1", "workflows/w1/journal.jsonl",
+                    _desk_assistant("x9", "2026-11-13T20:09:00.000Z", output_tokens=5_000_000))
+        data, hist = transcripts.load_desktop_state("desk-1", str(p))
+        extra = (350_000 * 4 + 1_000 * 20) / 1e6 + 2 * 0.50
+        self.assertAlmostEqual(data["cost"]["total_cost_usd"], alone["cost"]["total_cost_usd"] + extra)
+        self.assertAlmostEqual(data["_session_cost"]["cost_subagents"], extra)
+        self.assertEqual(data["context_window"], alone["context_window"])
+        self.assertAlmostEqual(hist[-1]["cost"]["total_cost_usd"], data["cost"]["total_cost_usd"])
+        self.assertEqual([h["t"] for h in hist], sorted(h["t"] for h in hist))
+        self.assertEqual(len(hist), 4)
+
+    def test_running_subagent_updates_cost(self):
+        p = self._basic()
+        f = self._agent("desk-1", "agent-a.jsonl", _desk_assistant("s1", "2026-11-13T20:06:00.000Z", output_tokens=1_000))
+        one, _ = transcripts.load_desktop_state("desk-1", str(p))
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(_desk_assistant("s2", "2026-11-13T20:07:00.000Z", output_tokens=1_000) + "\n")
+        two, _ = transcripts.load_desktop_state("desk-1", str(p))
+        self.assertAlmostEqual(two["cost"]["total_cost_usd"] - one["cost"]["total_cost_usd"], 0.02)
+
+    def test_unknown_model_marked_on_screen(self):
+        p = self._write("desk-7", [_desk_assistant("m1", "2026-11-13T20:00:00.000Z",
+                                                   model="claude-future-9", input_tokens=1_000, output_tokens=1_000)])
+        data, hist = transcripts.load_desktop_state("desk-7", str(p))
+        self.assertEqual(data["_session_cost"]["unpriced"], ["claude-future-9"])
+        with patch.object(monitor, "cached_cross_session_costs", return_value=(0.0, 0.0)):
+            frame = _ANSI_RE.sub("", "\n".join(render_frame(data, hist, 100, 60)))
+        self.assertIn("model price unknown", frame)
+        modal = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(data, hist, 100, 90)))
+        self.assertIn("LAST REQUEST (est., model price unknown)", modal)
+        self.assertIn("No price for claude-future-9", modal)
+
     def test_env_override_window(self):
         p = self._basic()
-        with patch.object(transcripts, "DESKTOP_CTX_SIZE", 400_000):
+        with patch.object(transcripts, "DESKTOP_CTX_SIZE", 600_000):
             data, _ = transcripts.load_desktop_state("desk-1", str(p))
-        self.assertEqual(data["context_window"]["context_window_size"], 400_000)
+        self.assertEqual(data["context_window"]["context_window_size"], 600_000)
+
+    def test_busy_subagents_keep_context_rate(self):
+        def at(sec):
+            return f"2026-11-13T20:{sec // 60:02d}:{sec % 60:02d}.000Z"
+        p = self._write("desk-8", [
+            _desk_assistant("m1", at(0), input_tokens=280_000),
+            _desk_assistant("m2", at(300), input_tokens=320_000)])
+        agents = p.parent / "desk-8" / "subagents"
+        agents.mkdir(parents=True)
+        (agents / "agent-a.jsonl").write_text("".join(
+            _desk_assistant(f"s{i}", at(i + 1), output_tokens=1_000) + "\n" for i in range(250)),
+            encoding="utf-8")
+        data, hist = transcripts.load_desktop_state("desk-8", str(p))
+        self.assertAlmostEqual(hist[-1]["cost"]["total_cost_usd"], data["cost"]["total_cost_usd"])
+        self.assertAlmostEqual(shared.calc_rates(hist)[1], 2.0, places=3)  # 70 % -> 80 % in 5 min
+
+    def test_subagent_change_with_equal_tokens_refreshes_cost(self):
+        p = self._basic()
+        agents = p.parent / "desk-1" / "subagents"
+        agents.mkdir(parents=True)
+        f = agents / "agent-a.jsonl"
+        rec = json.loads(_desk_assistant("s1", "2026-11-13T20:06:00.000Z", output_tokens=1_000,
+                                         model="claude-opus-5-6"))
+        f.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        one = transcripts.load_desktop_state("desk-1", str(p))[0]["_session_cost"]["cost_subagents"]
+        rec["message"]["usage"]["speed"] = "fast"
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        two = transcripts.load_desktop_state("desk-1", str(p))[0]["_session_cost"]["cost_subagents"]
+        self.assertAlmostEqual(two, one * 2)
 
     def test_incremental_append_and_partial_line(self):
         p = self._basic()
@@ -5933,6 +6063,190 @@ class TestCurrentModelPricing(unittest.TestCase):
     def test_aliases(self):
         self.assertEqual(_get_pricing("fable")["input"], 8.0)
         self.assertEqual(_model_code("mythos"), ("MY", ""))
+
+
+class TestSessionCostFiles(unittest.TestCase):
+    """Session cost of a CLI session: main transcript plus subagent files."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        root = pathlib.Path(self._td.name).resolve()
+        self.proj = root / "proj"
+        self.proj.mkdir()
+        self.jl = self.proj / "cli-1.jsonl"
+        for target in (patch.object(transcripts, "CLAUDE_PROJECTS_DIR", root),
+                       patch.object(transcripts, "_CLAUDE_DIR", root),
+                       patch.object(transcripts, "_SESSION_COST_TTL", 0.0)):
+            target.start()
+            self.addCleanup(target.stop)
+        for cache in (transcripts._SESSION_COST_CACHE, transcripts._usage_files, transcripts._usage_cache):
+            cache.clear()
+            self.addCleanup(cache.clear)
+        self.data = {"session_id": "cli-1", "transcript_path": str(self.jl)}
+
+    def _rec(self, mid, out, model="claude-opus-5-6"):
+        return _desk_assistant(mid, "2026-11-13T20:00:00.000Z", model=model, output_tokens=out) + "\n"
+
+    def _cost(self):
+        return transcripts._aggregate_session_cost(self.data)
+
+    def _add_agent(self, name, text):
+        d = self.proj / "cli-1" / "subagents"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(text, encoding="utf-8")
+
+    def test_sum_includes_subagents(self):
+        self.jl.write_text(self._rec("m1", 1_000_000), encoding="utf-8")
+        self._add_agent("agent-a.jsonl", self._rec("s1", 500_000))
+        c = self._cost()
+        self.assertAlmostEqual(c["cost_total"], 30.0)
+        self.assertAlmostEqual(c["cost_subagents"], 10.0)
+        with patch.object(monitor, "load_history", return_value=[]):
+            text = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(
+                dict(self.data, cost={"total_cost_usd": 30.0}, model={"id": "claude-opus-5-6"}), [], 100, 90)))
+        self.assertIn("incl. subagents", text)
+        self.assertNotIn("delta", text)
+
+    def test_append_and_rewrite_are_followed(self):
+        self.jl.write_text(self._rec("m1", 1_000_000), encoding="utf-8")
+        self.assertAlmostEqual(self._cost()["cost_total"], 20.0)
+        with open(self.jl, "a", encoding="utf-8") as fh:
+            fh.write(self._rec("m2", 1_000_000))
+        self.assertAlmostEqual(self._cost()["cost_total"], 40.0)
+        self.jl.write_text(self._rec("z", 2_000_000) + self._rec("y", 2_000_000) + self._rec("x", 3_000_000),
+                           encoding="utf-8")
+        self.assertAlmostEqual(self._cost()["cost_total"], 140.0)
+
+    def test_last_record_without_newline_counts_once(self):
+        self.jl.write_text(self._rec("m1", 1_000_000).rstrip("\n"), encoding="utf-8")
+        self.assertAlmostEqual(self._cost()["cost_total"], 20.0)
+        with open(self.jl, "a", encoding="utf-8") as fh:
+            fh.write("\n" + self._rec("m2", 1_000_000)[:30])  # next record half-written
+        self.assertAlmostEqual(self._cost()["cost_total"], 20.0)
+
+    def test_large_session_read_in_steps(self):
+        self.jl.write_text("".join(self._rec(f"m{i}", 1_000) for i in range(40)), encoding="utf-8")
+        self._add_agent("agent-a.jsonl", "".join(self._rec(f"s{i}", 1_000) for i in range(40)))
+        with patch.object(transcripts, "_DESKTOP_READ_BUDGET", self.jl.stat().st_size // 3):
+            first = self._cost()
+            self.assertIsNone(first)
+            self.assertTrue(transcripts.session_cost_loading(self.data))
+            text = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(self.data, [], 100, 90)))
+            self.assertIn("reading the transcripts", text)
+            for _ in range(12):
+                last = self._cost()
+        self.assertFalse(transcripts.session_cost_loading(self.data))
+        self.assertEqual(last["output"], 80_000)  # nothing lost or doubled at the step edges
+
+    def test_oversized_subagent_is_reported(self):
+        self.jl.write_text(self._rec("m1", 1_000), encoding="utf-8")
+        self._add_agent("agent-a.jsonl", self._rec("s1", 1_000) * 5)
+        with patch.object(transcripts, "TRANSCRIPT_MAX_BYTES", self.jl.stat().st_size * 2):
+            c = self._cost()
+            text = _ANSI_RE.sub("", "\n".join(monitor.render_cost_breakdown(self.data, [], 100, 90)))
+        self.assertEqual(c["subagents_skipped"], 1)
+        self.assertIn("Not counted: 1 subagent transcript(s)", text)
+
+    def test_stats_report_skipped_transcripts(self):
+        self.jl.write_text(self._rec("m1", 1_000), encoding="utf-8")
+        (self.proj / "cli-2.jsonl").write_text(self._rec("n1", 7_000) * 5, encoding="utf-8")
+        with patch.object(transcripts, "TRANSCRIPT_MAX_BYTES", self.jl.stat().st_size * 2):
+            models, ov = transcripts.scan_transcript_stats("all")
+        self.assertEqual(models["claude-opus-5-6"]["output"], 1_000)
+        self.assertEqual((ov["sessions"], ov["skipped_large"]), (1, 1))
+        transcripts._usage_cache.clear()
+        models, ov = transcripts.scan_transcript_stats("all")
+        self.assertEqual(models["claude-opus-5-6"]["output"], 8_000)
+        self.assertEqual(ov["skipped_large"], 0)
+
+    def test_stats_name_the_limit_when_every_transcript_is_skipped(self):
+        self.jl.write_text(self._rec("m1", 1_000), encoding="utf-8")
+        with patch.object(transcripts, "TRANSCRIPT_MAX_BYTES", 10):
+            transcripts.scan_transcript_stats("all")
+        with patch.object(monitor, "_stats_refresh_async"):
+            text = _ANSI_RE.sub("", "\n".join(monitor.render_stats(100, 60, "all")))
+        self.assertIn("Not counted: 1 transcript(s)", text)
+
+    def test_repeat_without_usage_keeps_the_request(self):
+        blank = json.loads(self._rec("m1", 0))
+        blank["message"].pop("usage")
+        self.jl.write_text(self._rec("m1", 10_000) + json.dumps(blank) + "\n", encoding="utf-8")
+        self.assertEqual(self._cost()["output"], 10_000)
+
+    def test_agent_without_usage_gives_no_zero_estimate(self):
+        self.jl.write_text('{"type":"user"}\n', encoding="utf-8")
+        blank = json.loads(self._rec("s1", 0))
+        blank["message"].pop("usage")
+        self._add_agent("agent-a.jsonl", json.dumps(blank) + "\n")
+        self.assertIsNone(self._cost())
+
+    def test_transcript_limit(self):
+        self.assertEqual(shared.TRANSCRIPT_MAX_BYTES, 1024 ** 3)
+
+
+class TestCostWindows(unittest.TestCase):
+    """TDY/WEK windows and the CTF warning on incomplete readings."""
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "needs time.tzset")
+    def test_week_starts_at_local_midnight_across_clock_change(self):
+        class Now(datetime):
+            @classmethod
+            def today(cls):
+                return cls(2026, 10, 26, 12, 0)
+        starts = []
+        with tempfile.TemporaryDirectory() as td, \
+                patch.dict(os.environ, {"TZ": "Europe/Bratislava"}):
+            time.tzset()
+            try:
+                d = pathlib.Path(td)
+                (d / "s1.jsonl").write_text(json.dumps(
+                    {"_schema_version": 1, "t": 1_792_000_000, "cost": {"total_cost_usd": 1}}) + "\n",
+                    encoding="utf-8")
+                with patch.object(monitor, "DATA_DIR", d), patch.object(monitor, "datetime", Now), \
+                        patch.object(monitor, "is_safe_dir", return_value=True), \
+                        patch.object(monitor, "_baseline_delta",
+                                     side_effect=lambda e, s: starts.append(s) or 0.0):
+                    monitor.calc_cross_session_costs()
+                expected = datetime(2026, 10, 20).timestamp()
+            finally:
+                os.environ.pop("TZ", None)
+                time.tzset()
+        self.assertEqual(starts[1], expected)
+
+    def test_missing_cost_is_not_a_zero_baseline(self):
+        entries = [{"t": 100, "cost": {"total_cost_usd": 10}}, {"t": 200, "cost": {}},
+                   {"t": 400, "cost": {"total_cost_usd": 15}}]
+        self.assertEqual(monitor._baseline_delta(entries, 300), 5)
+
+    def test_no_ctf_without_a_context_reading(self):
+        self.assertEqual(monitor.collect_warnings({"context_window": {}}, None, 20.0), [])
+        self.assertEqual(monitor.collect_warnings(
+            {"context_window": {"used_percentage": 90}}, None, 20.0), ["CTF <1m"])
+
+
+class TestSetupGuides(unittest.TestCase):
+    """The commands the setup guides tell people to paste."""
+
+    DOCS = pathlib.Path(monitor.__file__).resolve().parent / "docs"
+
+    def test_statusline_path_is_quoted(self):
+        for name in ("windows", "macos", "linux"):
+            text = (self.DOCS / f"setup-{name}.md").read_text(encoding="utf-8")
+            commands = re.findall(r'"command": "((?:[^"\\]|\\.)*)"', text)
+            commands = [c for c in commands if "$p" not in c]  # the tip that prints the line
+            self.assertGreaterEqual(len(commands), 2, name)
+            for raw in commands:
+                value = json.loads(f'"{raw}"')
+                self.assertRegex(value, r'^(py|python3) "[^"]+/statusline\.py"$', name)
+
+    def test_windows_guide_never_overwrites_settings(self):
+        text = (self.DOCS / "setup-windows.md").read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if "New-Item" in line and "Directory" not in line:
+                self.assertIn("if (-not (Test-Path", line)
+                self.assertNotIn("-Force", line)
+        self.assertIn("-ItemType File -Value '{}'", text)
 
 if __name__ == "__main__":
     result = unittest.main(verbosity=2, exit=False)

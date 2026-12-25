@@ -1,6 +1,6 @@
 # CC AIO MON — Architecture Overview
 
-> v1.21.1 · Target reader: new contributor who just cloned the repo.
+> v1.21.2 · Target reader: new contributor who just cloned the repo.
 > Goal: understand "where is what and how do things relate" in ~10 minutes.
 > For the full feature reference see [README.md](../README.md).
 > For the IPC field schema see [FILE-IPC-CONTRACT.md](FILE-IPC-CONTRACT.md).
@@ -82,9 +82,9 @@ desktop app) and the daemon worker threads (see Section 5). The crash logger (`_
 uncaught exceptions to `monitor-crash.log` because the alt-screen buffer would
 otherwise swallow any traceback silently. A section index keeps the module navigable. The `test_debt016` maintainability trigger sits at 3700 LOC.
 
-**transcripts.py** — Transcript-derived data, no rendering (~1 400 LOC). The token-stats
+**transcripts.py** — Transcript-derived data, no rendering (~1 500 LOC). The token-stats
 usage scanner (`scan_transcript_stats`), desktop app sessions (`list_desktop_sessions`,
-`load_desktop_state`), the session cost breakdown (`_aggregate_session_cost`), the
+`load_desktop_state`), the session cost breakdown incl. subagents (`_aggregate_session_cost`), the
 subagent scan (`scan_subagents`), title / effort / permission mode from the transcript
 head and tail, the model metadata and pricing table (`_MODELS`, `_get_pricing`) and
 Claude Code's session registry (`live_session_ids`). `monitor.py` reaches it as
@@ -309,7 +309,9 @@ flag. On Unix, no action needed.
 
 **Keyboard input** (`monitor.poll_key`): on Windows, uses `msvcrt.kbhit` +
 `msvcrt.getch`. On Unix, puts the terminal in cbreak mode via `termios` +
-`tty.setcbreak` and reads one character.
+`tty.setcbreak`, reads the waiting bytes with `os.read` into the module's own
+buffer and returns one key per call; `sys.stdin` is not used for reading because
+its buffer would hide the rest of an escape sequence from `select`.
 
 **Singleton lock** (`shared.acquire_singleton_lock`): on Windows, uses
 `msvcrt.locking(fd, LK_NBLCK, 1)`. On Unix, uses `fcntl.flock(fd, LOCK_EX | LOCK_NB)`.

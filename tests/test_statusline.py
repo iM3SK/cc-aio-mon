@@ -674,7 +674,8 @@ class TestTrimHistory(unittest.TestCase):
         # F-035: lines of ~3 KiB push the file past HISTORY_READ_MAX before it
         # reaches HISTORY_TRIM_TO lines; the trim must still shrink it.
         import json, tempfile, pathlib
-        from statusline import _trim_history, MAX_FILE_SIZE, HISTORY_READ_MAX
+        from statusline import _trim_history, MAX_FILE_SIZE
+        from shared import HISTORY_READ_MAX
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl",
                                           delete=False, encoding="utf-8")
         pad = "x" * 3000
@@ -733,6 +734,59 @@ class TestTrimHistory(unittest.TestCase):
             self.assertNotIn('{"deep": true}', result)
         finally:
             p.unlink()
+
+
+class TestTrimKeepsCrossSessionCost(unittest.TestCase):
+    """TDY / WEK of a history trimmed as it grows match the untrimmed one."""
+
+    def _entries(self, days, per_day, first_cost=0.0):
+        from datetime import datetime, timedelta
+        noon = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        cost = first_cost
+        for back in days:
+            start = (noon - timedelta(days=back)).timestamp()
+            for i in range(per_day):
+                cost += 0.05
+                yield {"session_id": "wk", "_schema_version": 1, "pad": "x" * 1500,
+                       "context_window": {"used_percentage": 20.0},
+                       "cost": {"total_cost_usd": round(cost, 2)}, "t": start + i * 0.05}
+
+    def _totals(self, days, per_day):
+        import json, pathlib, tempfile
+        import monitor, statusline
+        got = []
+        for trim in (False, True):
+            with tempfile.TemporaryDirectory() as td:
+                f = pathlib.Path(td) / "wk.jsonl"
+                buf, size, trims = [], 0, 0
+                for e in self._entries(days, per_day):
+                    buf.append(json.dumps(e) + "\n")
+                    size += len(buf[-1])
+                    if trim and size > statusline.MAX_FILE_SIZE:
+                        f.write_text("".join(buf), encoding="utf-8")
+                        statusline._trim_history(f)
+                        self.assertLessEqual(f.stat().st_size, statusline.MAX_FILE_SIZE // 2)
+                        buf = f.read_text(encoding="utf-8").splitlines(True)
+                        size, trims = f.stat().st_size, trims + 1
+                f.write_text("".join(buf), encoding="utf-8")
+                self.assertEqual(trims > 1, trim)
+                with patch.object(monitor, "DATA_DIR", pathlib.Path(td)):
+                    got.append(monitor.calc_cross_session_costs())
+                    if trim:
+                        rates = monitor.load_history("wk", 5000)
+                        self.assertFalse([e for e in rates if e.get("_daily")])
+        return got
+
+    def test_week_of_events(self):
+        plain, trimmed = self._totals(range(9, -1, -1), 250)
+        self.assertAlmostEqual(trimmed[0], plain[0])
+        self.assertAlmostEqual(trimmed[1], plain[1])
+        self.assertGreater(plain[1], plain[0])
+
+    def test_session_resumed_after_a_long_pause(self):
+        plain, trimmed = self._totals((30, 20, 3, 0), 600)
+        self.assertAlmostEqual(trimmed[0], plain[0])
+        self.assertAlmostEqual(trimmed[1], plain[1])
 
 
 # ---------------------------------------------------------------------------

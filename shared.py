@@ -43,7 +43,7 @@ _ANSI_RE = re.compile(r"\033(?:\[[0-9;?]*[a-zA-Z~]|\][^\x07]*\x07)")
 MAX_FILE_SIZE = 1_048_576  # 1 MB
 HISTORY_READ_MAX = MAX_FILE_SIZE * 2   # 2 MB — per-session JSONL read cap (headroom over 1 MB trim target)
 HISTORY_AGGREGATE_MAX = MAX_FILE_SIZE * 10  # 10 MB — cross-session cost aggregation cap
-TRANSCRIPT_MAX_BYTES = 50 * 1024 * 1024  # 50 MiB — cap on per-transcript reads
+TRANSCRIPT_MAX_BYTES = 1024 * 1024 * 1024  # 1 GiB — cap on per-transcript reads (streamed, never held whole)
 
 # Named time constants — eliminate magic-number duplication across monitor/pulse/statusline.
 # All values are seconds (wall-clock or monotonic context depends on call site).
@@ -57,7 +57,7 @@ DATA_DIR = pathlib.Path(tempfile.gettempdir()) / DATA_DIR_NAME
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 # Single source of truth for app version — imported by monitor.py, pulse.py, update.py
-VERSION = "1.21.1"
+VERSION = "1.21.2"
 
 # File-IPC contract version. Statusline writes this field on every snapshot
 # and history entry; bumped when the JSON shape changes incompatibly. Monitor's
@@ -71,6 +71,9 @@ SCHEMA_VERSION = 1
 # yields a ~2-hour rolling window — enough for BRN/CTR rate smoothing without
 # rereading the entire per-session JSONL.
 HISTORY_RATE_SAMPLES = 120
+# A fall of used_percentage by this many points between two samples is a context
+# reset (/compact, auto-compact, /clear), not normal fluctuation.
+CTX_RESET_DROP = 5.0
 
 
 def ensure_utf8_stdout():
@@ -282,7 +285,8 @@ def load_history(sid: str, n: int = HISTORY_RATE_SAMPLES, data_dir: Optional[pat
     out = []
     for ln in lines[-n:]:
         entry = json_object(ln)
-        if entry is not None and schema_readable(entry):
+        # "_daily" lines are cost baselines the trim keeps for TDY/WEK, not samples.
+        if entry is not None and schema_readable(entry) and not entry.get("_daily"):
             out.append(entry)
     return out
 
@@ -1250,8 +1254,23 @@ def calc_rates(hist: List[dict]) -> Tuple[Optional[float], Optional[float]]:
     # Optional object fields of the wrong type have missing-field semantics.
     c0 = _num(as_dict(hist[0].get("cost")).get("total_cost_usd"))
     c1 = _num(as_dict(hist[-1].get("cost")).get("total_cost_usd"))
-    x0 = _num(as_dict(hist[0].get("context_window")).get("used_percentage"))
-    x1 = _num(as_dict(hist[-1].get("context_window")).get("used_percentage"))
     brn = (c1 - c0) / dt * 60 if c1 >= c0 else None
-    ctr = (x1 - x0) / dt * 60 if x1 >= x0 else None
-    return brn, ctr
+    return brn, _context_rate(hist)
+
+
+def _context_rate(hist: List[dict]) -> Optional[float]:
+    """Context growth in %/min since the last context reset in time-ordered
+    `hist`. None when it cannot be told (too short a stretch, or net shrinking)."""
+    pts = []
+    for e in hist:
+        pct = nonnegative_number(as_dict(e.get("context_window")).get("used_percentage"))
+        if pct is None:
+            continue  # no reading (e.g. right after /compact) is not a drop to 0
+        if pts and pts[-1][1] - pct >= CTX_RESET_DROP:
+            pts = []
+        pts.append((_num(e.get("t"), 0), pct))
+    if not pts:
+        return 0.0
+    dt = pts[-1][0] - pts[0][0]
+    grown = pts[-1][1] - pts[0][1]
+    return grown / dt * 60 if dt >= 10 and grown >= 0 else None

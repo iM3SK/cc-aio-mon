@@ -242,8 +242,8 @@ Every session is listed; the list scrolls to keep the cursor visible, with the h
 
 The Claude desktop app runs Claude Code without its terminal interface, so the `statusLine` command never runs and no snapshot reaches the temp directory. The monitor reads these sessions from their transcript instead and marks them `desktop app, estimated` (`est.` in a narrow terminal, where a long session name is cut with `…` so the tags stay visible):
 
-- **CST, BRN** — estimated from per-model token prices, counting each request once. TDY / WEK still sum CLI sessions only.
-- **CTX** — from the last request's input tokens, against the model's context window (1M for current models, 200K for Haiku 4.5 and older); set `CC_MON_DESKTOP_CTX` to override.
+- **CST, BRN** — estimated from per-model token prices, counting each request once, subagents included. A model without a known price uses Sonnet-tier rates and is marked `model price unknown`. TDY / WEK still sum CLI sessions only.
+- **CTX** — from the last request's input tokens, against the window Claude Code compacts at: 400K for models with a native 1M window (1M once a request is larger than 400K), 200K for Opus 4.6, Sonnet 4.6 (1M with `[1m]`), Haiku 4.5 and older. After `/autocompact` with another size, set `CC_MON_DESKTOP_CTX` to it. Subagents do not count.
 - **Cost breakdown (`c`)** — the same per-request estimate as CST. Each request is counted once (Claude Code repeats its usage on every content-block record) and 1-hour cache writes are priced at 2× input.
 - **APR, LNS** — `n/a`; the transcript records no API time or line counts.
 - **5HL / 7DL** — shown only while a CLI session reports them (the limits are per account); otherwise `n/a`.
@@ -291,7 +291,7 @@ The ranges apply to CTX, 5HL, FBL, 7DL and CTR in the statusline and the dashboa
 | `CC_MON_BRN_MAX` | `10.0` | dashboard | Burn rate bar ceiling ($/min). Set higher if your bar pins (24/7 Opus API). |
 | `CC_MON_CST_MAX` | `1000.0` | dashboard | Cost bar ceiling ($ per session). Raise for long-running API sessions. |
 | `CC_MON_CTR_MAX` | `10.0` | dashboard | Context change rate ceiling (%/min). |
-| `CC_MON_DESKTOP_CTX` | `0` (model window) | dashboard | Context-window size (tokens) for desktop app sessions. |
+| `CC_MON_DESKTOP_CTX` | `0` (auto-compact window) | dashboard | Window (tokens) behind CTX of desktop app sessions; set it to your `/autocompact` size. |
 | `CC_AIO_MON_FABLE_REFRESH_SEC` | `300` | statusline | FBL usage-cache refresh interval; `0` keeps FBL read-only |
 | `CC_AIO_MON_REMOTE` | *(unset)* | dashboard + updater | Accepted `origin` URL for self-update (e.g. your fork) |
 | `CLAUDE_CONFIG_DIR` | *(unset)* | all | Claude Code config directory (transcripts and `.claude.json`); defaults to `~/.claude` and `~` |
@@ -316,7 +316,7 @@ export CLAUDE_STATUS_CRIT=90
 
 - State files: atomic write via `NamedTemporaryFile` + `os.replace()` (no partial reads)
 - History: append-only JSONL, written only after snapshot succeeds — keeps `.json` and `.jsonl` in sync
-- Auto-trimmed when file exceeds 1 MB (keeps last 1000 entries)
+- Auto-trimmed when file exceeds 1 MB (keeps the newest entries, up to 1000 and 512 KB, plus the first and last cost of the last 8 active days, so TDY and WEK stay exact)
 - Stale `.tmp` files older than 60 seconds cleaned up automatically
 - Dead sessions auto-purged: the `.json` snapshot after 48 hours, the `.jsonl` history 8 days after its last write
 - Session detection: files older than 30 minutes marked as stale unless Claude Code still has the session open — metrics dimmed, `Session Inactive (Nm)` header shown with minutes-since-last-update, last known values preserved (see [Session States](#session-states))
@@ -353,7 +353,7 @@ export CLAUDE_STATUS_CRIT=90
 
 - **Refresh between events** — the statusline runs only on Claude Code events (see [How It Works](#how-it-works)), so between them the dashboard shows the last reported values. Set `refreshInterval` in the `statusLine` block to refresh on a timer.
 - **Desktop app sessions are estimates** — see [Desktop app sessions](#desktop-app-sessions).
-- **Pricing drift** — model prices are hardcoded snapshots of Anthropic's published rates at release time. If Anthropic adjusts pricing, cost breakdown numbers drift until the next release. Cost breakdown stores explicit per-model per-1M-token rates; cache-read rates are roughly 0.1× and 5-minute cache writes 1.25× the model's input rate, 1-hour cache writes 2×. Current priced families: Fable (5 / 5.1 / 5.2), Mythos (5 / 5.1 / 5.2), Opus (4.1 / 4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5), Sonnet (4.5 / 4.6 / 5 / 5.5), Haiku (3.5 / 4.5 / 5.5). Cache-read rates are lower on Fable and Mythos 5.1 / 5.2 (0.025×), Opus 5.5 (0.05×), and Sonnet 5.5 (0.05×). Haiku 5.5 bills a prompt above 100K tokens at 5× its base rates. Fast mode (Fable and Mythos 5.2, Opus 5.5, Opus 5, Opus 4.8) applies the cache multipliers on top of its own rates.
+- **Pricing drift** — model prices are hardcoded snapshots of Anthropic's published rates at release time. If Anthropic adjusts pricing, cost breakdown numbers drift until the next release. Cost breakdown stores explicit per-model per-1M-token rates; cache-read rates are roughly 0.1× and 5-minute cache writes 1.25× the model's input rate, 1-hour cache writes 2×. Current priced families: Fable (5 / 5.1 / 5.2), Mythos (5 / 5.1 / 5.2), Opus (4 / 4.1 / 4.5 / 4.6 / 4.7 / 4.8 / 5 / 5.5 / 5.6), Sonnet (4 / 4.5 / 4.6 / 5 / 5.5 / 5.6), Haiku (3.5 / 4.5 / 5.5). Cache-read rates are lower on Fable and Mythos 5.1 / 5.2 (0.025×), Opus 5.5 / 5.6 (0.05×), and Sonnet 5.5 / 5.6 (0.05×). Haiku 5.5 bills a prompt above 100K tokens at 5× its base rates. A model missing from the list is priced at Sonnet-tier rates and marked `model price unknown`. Fast mode (Fable and Mythos 5.2, Opus 5.6, Opus 5.5, Opus 5, Opus 4.8) applies the cache multipliers on top of its own rates.
 - **Local timezone everywhere** — all timestamps (header clock, daily aggregation, rollback tags like `pre-update-YYYYMMDD-HHMMSS`, pulse JSONL entries) use the machine's local timezone, not UTC. If you ship temp-dir logs to a maintainer in a different zone, clock labels will not line up — report the date plus your TZ offset when filing an issue.
 
 ## Troubleshooting

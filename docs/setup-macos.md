@@ -39,12 +39,12 @@ Add to `~/.claude/settings.json`:
 {
   "statusLine": {
     "type": "command",
-    "command": "python3 /Users/yourname/.cc-aio-mon/statusline.py"
+    "command": "python3 \"/Users/yourname/.cc-aio-mon/statusline.py\""
   }
 }
 ```
 
-Replace `/Users/yourname` with your actual home path (`echo $HOME`).
+Replace `/Users/yourname` with your actual home path (`echo $HOME`). Keep the escaped quotes (`\"`) around the path: without them a space in it breaks the command.
 
 **If `settings.json` already has other settings**, add only the `statusLine` key — do not overwrite the file. The file must remain valid JSON.
 
@@ -88,7 +88,7 @@ Restart Claude Code after updating. See [README — Updating](../README.md#updat
 ## Troubleshooting
 
 **Statusline not appearing**
-- Use an absolute path: `"command": "python3 /Users/you/.cc-aio-mon/statusline.py"`.
+- Use an absolute path in escaped quotes: `"command": "python3 \"/Users/you/.cc-aio-mon/statusline.py\""`.
 - The statusline does not run in the Claude desktop app; its sessions appear in the monitor's DESKTOP APP section instead.
 - After changing the command, restart Claude Code to pick up the new settings.
 

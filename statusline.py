@@ -29,13 +29,14 @@ import struct
 import subprocess
 import sys
 import time
+from datetime import datetime
 
 from shared import (as_dict, json_object, calc_rates as _calc_rates, _num, _sanitize, safe_read, read_tail, is_safe_dir, atomic_write_text,
                     f_tok, f_cost_value, f_cd, nonnegative_number,
                     ensure_data_dir, ensure_utf8_stdout, load_history as _shared_load_history,
                     lock_file_handle, unlock_file_handle, acquire_singleton_lock, which_abs,
-                    _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_READ_MAX, HISTORY_RATE_SAMPLES,
-                    DATA_DIR, RESERVED_SIDS, SCHEMA_VERSION,
+                    _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_AGGREGATE_MAX, HISTORY_RATE_SAMPLES,
+                    DATA_DIR, RESERVED_SIDS, SCHEMA_VERSION, schema_readable, MIN_EPOCH,
                     strip_context_suffix, level_color, brn_color,
                     char_width,
                     read_fable_weekly, fable_display_state, FABLE_REFRESH_SEC, FABLE_SETTINGS_STEM,
@@ -637,6 +638,8 @@ def main():
 # IPC — shared state for monitor.py
 # ---------------------------------------------------------------------------
 HISTORY_TRIM_TO = 1000
+HISTORY_DAILY_KEEP = 8  # active days whose cost baselines survive a trim (WEK spans 7)
+_DAILY_ROOM = 4096  # bytes set aside for those baselines (2 short lines per day)
 # MAX_FILE_SIZE, DATA_DIR imported from shared.py
 
 
@@ -705,17 +708,48 @@ def write_shared_state(data: dict):
         pass
 
 
+def _daily_baselines(lines, tail_start):
+    """Compact cost records for what the trim is about to drop: the first and
+    last entry of each of the newest HISTORY_DAILY_KEEP local days that have
+    entries. monitor._baseline_delta reads only those, so TDY and WEK stay the
+    same after a trim. Entries kept in the tail (index >= tail_start) need none."""
+    days = {}
+    for i, ln in enumerate(lines):
+        entry = json_object(ln)
+        if entry is None or not schema_readable(entry):
+            continue
+        t = _num(entry.get("t"), 0)
+        cost = nonnegative_number(as_dict(entry.get("cost")).get("total_cost_usd"))
+        if t < MIN_EPOCH or cost is None:
+            continue
+        try:
+            day = datetime.fromtimestamp(t).date()
+        except (OverflowError, OSError, ValueError):
+            continue
+        rec = (t, i, cost)
+        first, last = days.get(day, (rec, rec))
+        days[day] = (min(first, rec), max(last, rec))
+    out = []
+    for day in sorted(days)[-HISTORY_DAILY_KEEP:]:
+        for t, i, cost in sorted(set(days[day])):
+            if i < tail_start:
+                out.append(json.dumps({"_schema_version": SCHEMA_VERSION, "_daily": 1, "t": t,
+                                       "cost": {"total_cost_usd": cost}}))
+    return out
+
+
 def _trim_history(path: pathlib.Path):
-    # read_tail: a file that outgrew HISTORY_READ_MAX (long lines) still yields
-    # its newest lines, so the trim always runs instead of letting it grow.
-    raw = read_tail(path, HISTORY_READ_MAX)
+    # read_tail: a file that outgrew HISTORY_AGGREGATE_MAX still yields its
+    # newest lines, so the trim always runs instead of letting it grow. The cap
+    # is the one TDY/WEK are read with, so the daily baselines see the same lines.
+    raw = read_tail(path, HISTORY_AGGREGATE_MAX)
     if raw is None:
         return
     lines = raw.decode("utf-8", errors="replace").splitlines()
     # Keep at most HISTORY_TRIM_TO lines and at most half of MAX_FILE_SIZE, so
     # long lines cannot leave the file above the trigger and re-trim every write.
     kept = lines[-HISTORY_TRIM_TO:]
-    budget = MAX_FILE_SIZE // 2
+    budget = MAX_FILE_SIZE // 2 - _DAILY_ROOM
     size = 0
     start = len(kept)
     while start > 0:
@@ -734,6 +768,7 @@ def _trim_history(path: pathlib.Path):
             except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
             valid.append(ln)
+        valid = _daily_baselines(lines, len(lines) - len(kept)) + valid
         trimmed = "\n".join(valid) + "\n" if valid else ""
         atomic_write_text(path, trimmed)
 

@@ -1103,6 +1103,25 @@ class TestCalcRatesOrdering(unittest.TestCase):
         self.assertAlmostEqual(brn, 1.5, places=4)
         self.assertAlmostEqual(ctr, 15.0, places=4)
 
+    def test_ctr_counts_from_the_last_context_reset(self):
+        # 70 -> 90 %, compaction to 10 %, then +2 %/min for 20 minutes.
+        hist = [self._mk(self._T + i * 60, i * 0.01, 70 + i) for i in range(21)]
+        hist += [self._mk(self._T + (21 + i) * 60, 0.21 + i * 0.01, 10 + 2 * i) for i in range(21)]
+        brn, ctr = shared.calc_rates(hist)
+        self.assertAlmostEqual(brn, 0.01, places=4)
+        self.assertAlmostEqual(ctr, 2.0, places=4)
+
+    def test_ctr_right_after_reset_is_unknown(self):
+        hist = [self._mk(self._T, 0.0, 80.0), self._mk(self._T + 60, 0.1, 90.0),
+                self._mk(self._T + 120, 0.2, 10.0)]
+        self.assertIsNone(shared.calc_rates(hist)[1])
+
+    def test_ctr_ignores_small_dips_and_missing_readings(self):
+        hist = [self._mk(self._T, 0.0, 10.0), self._mk(self._T + 60, 0.0, 14.0),
+                self._mk(self._T + 120, 0.0, 12.0), self._mk(self._T + 180, 0.0, None),
+                self._mk(self._T + 240, 0.0, 18.0)]
+        self.assertAlmostEqual(shared.calc_rates(hist)[1], 2.0, places=4)
+
     def test_non_dict_entries_do_not_crash(self):
         self.assertEqual(shared.calc_rates([None, "x"]), (None, None))
 

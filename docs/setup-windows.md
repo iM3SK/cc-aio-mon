@@ -37,20 +37,20 @@ Open `%USERPROFILE%\.claude\settings.json` (create the file if it doesn't exist)
 {
   "statusLine": {
     "type": "command",
-    "command": "py C:/Users/<your-username>/.cc-aio-mon/statusline.py"
+    "command": "py \"C:/Users/<your-username>/.cc-aio-mon/statusline.py\""
   }
 }
 ```
 
 **If `settings.json` already has other settings**, add only the `statusLine` key — do not overwrite the file. The file must remain valid JSON.
 
-Use forward slashes in the path. On Windows, Claude Code runs the command through Git Bash when it is installed and through PowerShell otherwise; `py` works in both. Do not wrap the command in `bash -c '...'`: without Git Bash, `bash` from PowerShell is WSL, where `py` does not exist.
+Use forward slashes in the path and keep the escaped quotes (`\"`) around it: without them a space in the user name breaks the command. On Windows, Claude Code runs the command through Git Bash when it is installed and through PowerShell otherwise; `py` works in both. Do not wrap the command in `bash -c '...'`: without Git Bash, `bash` from PowerShell is WSL, where `py` does not exist.
 
-**Tip:** to print the exact command value for your machine, run:
+**Tip:** to print the exact `command` line for your machine, run:
 
 ```powershell
 $p = "$env:USERPROFILE\.cc-aio-mon\statusline.py" -replace '\\', '/'
-Write-Host "py $p"
+Write-Host ('"command": "py \"' + $p + '\""')
 ```
 
 The statusline runs only in Claude Code in a terminal. Sessions in the Claude desktop app have no statusline; the monitor reads them from their transcripts (see [README — Desktop app sessions](../README.md#desktop-app-sessions)).
@@ -98,7 +98,7 @@ Restart Claude Code after updating. See [README — Updating](../README.md#updat
 ## Troubleshooting
 
 **Statusline not appearing**
-- Use `"command": "py C:/Users/you/.cc-aio-mon/statusline.py"` with forward slashes.
+- Use `"command": "py \"C:/Users/you/.cc-aio-mon/statusline.py\""` with forward slashes and the escaped quotes around the path.
 - A `bash -c '...'` wrapper fails when Git Bash is not installed: Claude Code then runs the command in PowerShell, where `bash` is WSL and has no `py`.
 - The statusline does not run in the Claude desktop app; its sessions appear in the monitor's DESKTOP APP section instead.
 
@@ -128,8 +128,13 @@ Restart Claude Code after updating. See [README — Updating](../README.md#updat
 - Fallback: `Ctrl+C` to exit.
 
 **`settings.json` path not found**
+
+Creates the file only when it is missing; existing settings stay unchanged:
+
 ```powershell
-New-Item -Path "$env:USERPROFILE\.claude\settings.json" -ItemType File -Force
+$s = "$env:USERPROFILE\.claude\settings.json"
+New-Item -Path (Split-Path $s) -ItemType Directory -Force | Out-Null
+if (-not (Test-Path -LiteralPath $s)) { New-Item -Path $s -ItemType File -Value '{}' }
 ```
 
 ## Outbound network

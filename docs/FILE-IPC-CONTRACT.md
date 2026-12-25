@@ -1,4 +1,4 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.21.1
+# FILE-IPC CONTRACT: cc-aio-mon v1.21.2
 
 **Status**: Active  
 **Version**: 1.20.2 (`SCHEMA_VERSION` = 1)\
@@ -381,7 +381,8 @@ it).
 
 - **Trigger**: File size > 1 MB (`MAX_FILE_SIZE`)
 - **Read**: the last 2 MB (`HISTORY_READ_MAX`, `shared.read_tail`); a larger file still yields its newest whole lines
-- **Trim target**: Last 1000 lines (`HISTORY_TRIM_TO`), at most `MAX_FILE_SIZE // 2` bytes
+- **Trim target**: Last 1000 lines (`HISTORY_TRIM_TO`), at most `MAX_FILE_SIZE // 2` bytes including the daily baselines
+- **Daily baselines**: for the dropped part, the first and last cost of each of the newest 8 local days with entries (`HISTORY_DAILY_KEEP`) stay as compact lines `{"_schema_version", "_daily": 1, "t", "cost": {"total_cost_usd"}}` before the kept lines. `monitor.calc_cross_session_costs()` reads them like any entry, so TDY and WEK match an untrimmed history; `load_history()` skips them
 - **Atomic rewrite**: Temp file → replace (same pattern as snapshot)
 - **Malformed line handling**: Lines that fail `json.loads()` are silently dropped during trim
 - **Best-effort**: OSError during trim is caught; original file left alone
@@ -413,7 +414,7 @@ def load_history(sid, n=HISTORY_RATE_SAMPLES, data_dir=None):
     out = []
     for ln in lines[-n:]:
         entry = json_object(ln)
-        if entry is not None and schema_readable(entry):
+        if entry is not None and schema_readable(entry) and not entry.get("_daily"):
             out.append(entry)
     return out
 ```
@@ -449,11 +450,12 @@ Each line is a JSON object with these fields:
 | `MAX_FILE_SIZE` | 1 MB (1048576) | Trim trigger threshold |
 | `HISTORY_READ_MAX` | 2 MB (2097152) | Bounded read cap (1 MB + 1 MB headroom) |
 | `HISTORY_TRIM_TO` | 1000 lines | Target line count after trim |
+| `HISTORY_DAILY_KEEP` | 8 days | Active days whose cost baselines survive a trim |
 
 **Trim Workflow**:
 1. Write appends new JSONL line
 2. Check `path.stat().st_size > MAX_FILE_SIZE`
-3. If yes: read file (max 2 MB), split to lines, keep last 1000, rewrite atomically
+3. If yes: read file (max 10 MB, `HISTORY_AGGREGATE_MAX`), split to lines, keep the daily baselines and the newest lines within the trim target, rewrite atomically
 4. On read/write error: silently return (file left alone)
 
 ---
@@ -906,6 +908,6 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.21.1\
+**Document Version**: 1.21.2\
 **Last Verified**: 2026-11-13  
 **Status**: Production

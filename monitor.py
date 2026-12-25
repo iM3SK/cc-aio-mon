@@ -258,9 +258,25 @@ if IS_WIN:
         _orig_console_output_cp = None
 
 else:
+    import codecs
     import select
     import termios
     import tty
+
+    # Decoded characters read from the terminal but not handled yet. Reading
+    # through sys.stdin would hide them in Python's own buffer, where select()
+    # cannot see them, so an arrow key would act only after the next key press.
+    _key_buf = [""]
+    _key_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def _next_char():
+        """Next typed character, or "" when none is waiting."""
+        if not _key_buf[0]:
+            fd = sys.stdin.fileno()
+            if select.select([fd], [], [], 0)[0]:
+                _key_buf[0] = _key_decoder.decode(os.read(fd, 1024))
+        ch, _key_buf[0] = _key_buf[0][:1], _key_buf[0][1:]
+        return ch
 
     # In-progress escape sequence carried across poll_key calls. A sequence
     # split over multiple reads (slow SSH/tmux, bursty wheel) is buffered here
@@ -320,10 +336,9 @@ else:
             k = _key_pushback[0]
             _key_pushback[0] = None
             return k
-        r, _, _ = select.select([sys.stdin], [], [], 0)
-        if not r:
+        ch = _next_char()
+        if not ch:
             return None
-        ch = sys.stdin.read(1)
         if _esc_buf[0]:  # mid-sequence from a previous (split) read
             _esc_buf[0] += ch
             return _resolve_esc()
@@ -332,10 +347,10 @@ else:
             # Fast path: pull immediately-available bytes so atomic sequences
             # resolve in this one call; anything not yet arrived stays buffered.
             for _ in range(32):
-                r2, _, _ = select.select([sys.stdin], [], [], 0)
-                if not r2:
+                ch = _next_char()
+                if not ch:
                     break
-                _esc_buf[0] += sys.stdin.read(1)
+                _esc_buf[0] += ch
                 tok = _resolve_esc()
                 if not _esc_buf[0]:  # resolved (token or dropped)
                     return tok
@@ -536,8 +551,8 @@ def collect_warnings(data, cpm, xpm):
     """Returns list of warning label strings for active conditions."""
     warnings = []
     # CTF — context filling fast
-    if xpm and xpm > 0:
-        ctx_pct = _num(as_dict(data.get("context_window")).get("used_percentage"))
+    ctx_pct = nonnegative_number(as_dict(data.get("context_window")).get("used_percentage"))
+    if xpm and xpm > 0 and ctx_pct is not None:  # no reading, e.g. right after /compact
         if ctx_pct < 100:
             eta_mins = (100 - ctx_pct) / xpm
             if eta_mins < 30:
@@ -668,7 +683,9 @@ def _baseline_delta(entries, cutoff_ts):
         t = _num(e.get("t"), 0)
         if t <= 0:
             continue  # unplaceable (missing/invalid t) — can't partition it
-        cost = _num(as_dict(e.get("cost")).get("total_cost_usd"))
+        cost = nonnegative_number(as_dict(e.get("cost")).get("total_cost_usd"))
+        if cost is None:
+            continue  # no reading is not a cost of 0
         if t < cutoff_ts:
             baseline = cost
         else:
@@ -684,8 +701,10 @@ def calc_cross_session_costs():
     """Aggregate cost across all sessions for today and this week."""
     if not DATA_DIR.exists() or not is_safe_dir(DATA_DIR):
         return 0.0, 0.0
-    today_start = datetime.combine(datetime.today().date(), datetime.min.time()).timestamp()
-    week_start = today_start - 6 * SECONDS_1D
+    today = datetime.today().date()
+    today_start = datetime.combine(today, datetime.min.time()).timestamp()
+    # Local midnight, also in a week with a clock change.
+    week_start = datetime.combine(today - timedelta(days=6), datetime.min.time()).timestamp()
     today_total = 0.0
     week_total = 0.0
     for jl in DATA_DIR.glob("*.jsonl"):
@@ -1413,6 +1432,8 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     buf.append(f"{c(C_LABEL)}{B}CST{R} {mkbar(cst_pct, c(C_MONEY))}")
     reported_cost = f_cost_value(as_dict(data.get("cost")).get("total_cost_usd"))
     est_tag = f" {C_MUT}est.{R}" if is_desktop else ""
+    if as_dict(data.get("_session_cost")).get("unpriced"):
+        est_tag = f" {C_YEL}est., model price unknown{R}"
     buf.append(f"    {c(C_MUT)}CST:{R} {c(C_MONEY)}{reported_cost}{R}{est_tag}")
     # ── Cross-session cost (TDY / WEK) ─────────────────────
     tdy, wek = cached_cross_session_costs()
@@ -1549,7 +1570,7 @@ def render_legend(cols, rows):
     code(("INP", "Input Cost"), ("OUT", "Output Cost"))
     code(("CRD", "Cache Read Cost"), ("CWR", "Cache Write Cost"))
     code(("SAV", "Cache Savings"))
-    sub("SESSION BREAKDOWN — whole session, aggregated from transcript")
+    sub("SESSION BREAKDOWN — whole session incl. subagents, from transcripts")
     sub("SUM  Sum of estimates (delta warn if >15% off CST)")
     sub("CIN  Total Input - COUT  Total Output - CPM  Cost/Min")
     sub("WSR  Web Search Reqs - WFR  Web Fetch Reqs")
@@ -1722,6 +1743,8 @@ def render_cost_breakdown(data, hist, cols, rows):
         tc_title = "LAST REQUEST (est., std rates)"  # fast mode unknown
     else:
         tc_title = "LAST REQUEST (est.)"
+    if model_id and _entry is None:
+        tc_title = "LAST REQUEST (est., model price unknown)"
     tc_pad = max(0, SW - len(tc_title))
     buf.append(f"{BG_BAR}{C_WHT}{B}{tc_title}{R}{BG_BAR}{' ' * tc_pad}{R}")
     buf.append(sep(SW))
@@ -1769,6 +1792,14 @@ def render_cost_breakdown(data, hist, cols, rows):
                 buf.append(f"{C_MUT}SUM ~{sum_cost} (~= CST {cst_cost}){R}")
         else:
             buf.append(f"{C_MUT}SUM ~{f_cost_value(sess['cost_total'])} (transcript estimate){R}")
+        if sess.get("cost_subagents"):
+            buf.append(f"{C_MUT}incl. subagents ~{f_cost_value(sess['cost_subagents'])}{R}")
+        if sess.get("subagents_skipped"):
+            buf.append(f"{C_YEL}Not counted: {sess['subagents_skipped']} subagent transcript(s){R}")
+        if sess.get("unpriced"):
+            buf.append(f"{C_YEL}No price for {', '.join(sess['unpriced'])}: Sonnet-tier rates used{R}")
+    elif transcripts.session_cost_loading(data):
+        buf.append(f"{C_MUT}Session estimate: reading the transcripts...{R}")
     else:
         buf.append(f"{C_MUT}Session estimate unavailable: no usable transcript data.{R}")
         buf.append(f"{C_MUT}Check transcript access and the {TRANSCRIPT_MAX_BYTES // (1024 * 1024)} MiB file limit.{R}")
@@ -2545,6 +2576,11 @@ def _stats_refresh_async(period):
             _stats_scan_thread = None
 
 
+def _skipped_large_line(n):
+    return (f"{C_YEL}Not counted: {n} transcript(s) over "
+            f"{TRANSCRIPT_MAX_BYTES // (1024 * 1024)} MiB{R}")
+
+
 def render_stats(cols, rows, period="all"):
     SW = cols
     buf = []
@@ -2568,6 +2604,8 @@ def render_stats(cols, rows, period="all"):
         else:
             buf.append(f"{C_MUT}No transcript data found in ~/.claude/projects/{R}")
             buf.append(f"{C_MUT}(stats appear after at least one CC session){R}")
+        if overview.get("skipped_large"):
+            buf.append(_skipped_large_line(overview["skipped_large"]))
         buf.append(sep(SW))
         buf.append(f"{C_DIM}[{R}{C_LABEL}1{R}{C_DIM}]{C_MUT}all [{R}{C_WHT}2{R}{C_DIM}]{C_MUT}7d [{R}{C_WHT}3{R}{C_DIM}]{C_MUT}30d{R}")
         buf.append(f"{C_MUT}press any key to close{R}")
@@ -2591,6 +2629,7 @@ def render_stats(cols, rows, period="all"):
         f"  {C_YEL}({transcripts.MAX_TRANSCRIPT_FILES} file limit){R}"
         if overview.get("truncated") else ""
     )
+    skipped_large = overview.get("skipped_large", 0)
     buf.append(
         f"{C_LABEL}SES{R} {C_WHT}{n_sessions}{R} "
         f"{C_LABEL}DAY{R} {C_WHT}{n_days}{R} "
@@ -2598,6 +2637,8 @@ def render_stats(cols, rows, period="all"):
         f"{C_MUT}/{longest_streak}d{R}{trunc_tag}"
     )
     buf.append(f"{C_LABEL}LSS{R} {C_WHT}{f_dur(longest_ms)}{R} {C_LABEL}PEAK{R} {C_WHT}{most_active}{R}")
+    if skipped_large:
+        buf.append(_skipped_large_line(skipped_large))
 
     # -- Models section --
     total_all = sum(_total_tokens(m) for m in models.values())

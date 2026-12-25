@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.21.2 — 2026-12-25
+
+**Prices:**
+- **Opus 5.6 and Sonnet 5.6 have their own prices** ($4 / $20 and $2 / $10 per
+  MTok, cache reads $0.20 and $0.10, Opus fast mode $8 / $40). Both were priced
+  at the Sonnet-tier fallback of $3 / $15. The retired Opus 4 ($15 / $75) and
+  Sonnet 4 are listed too, and the short IDs `opus`, `sonnet` and `haiku` follow
+  the current release.
+- **A model without a known price is marked** `model price unknown` in the cost
+  breakdown and in the desktop CST line.
+
+**Bug fixes:**
+- **Token stats count transcripts over 50 MiB.** They were left out without
+  notice. The limit is now 1 GiB, and the modal shows how many files it skipped.
+- **TDY and WEK survive the history trim.** Trimming a session's history over
+  1 MB dropped the start of the day or week from the sums. The trim now keeps
+  the first and last cost of the last 8 active days.
+- **Subagents count in the session cost** — SUM in the cost breakdown and CST of
+  desktop app sessions. Requests that a forked agent's transcript repeats from
+  its parent count once.
+- **CTR and the CTF warning work after a compaction.** The rate is measured from
+  the last context reset instead of across it.
+  CTF stays off while there is no context reading.
+- **WEK starts at local midnight in a week with a clock change** too, and an entry
+  without a cost no longer counts as $0 in TDY and WEK.
+- **Arrow and Page keys act at once on Linux and macOS** instead of with the
+  next key press.
+- **CTX of desktop app sessions is based on the auto-compact window** (400K for
+  native 1M models, as in the statusline), so its thresholds are reached before
+  Claude Code compacts. Opus 4.6 and Sonnet 4.6 use 200K without `[1m]`. Set
+  `CC_MON_DESKTOP_CTX` after `/autocompact` with another size.
+
+**Setup guides:**
+- The Windows command for a missing `settings.json` no longer empties an
+  existing file.
+- The `statusLine` command has its path in quotes, so it works with a space in
+  the user name.
+
+**Tests:** 1115 passing (+33).
+
 ## v1.21.1 — 2026-12-13
 
 **Bug fixes:**

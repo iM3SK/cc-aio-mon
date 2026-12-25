@@ -117,12 +117,16 @@ If you add a new env var, add it here in the same commit.
 ### `CC_MON_DESKTOP_CTX`
 
 - **Type:** integer (tokens)
-- **Default:** `0` — the model's window from `transcripts._MODELS`
-  (`_model_context_window`: 1 000 000 for current models, 200 000 for
-  Haiku 4.5 and older), or 1 000 000 when the requested model carries `[1m]`
+- **Default:** `0` — the window Claude Code compacts at by default
+  (`transcripts._desktop_ctx_size`): 400 000 for models with a native 1M
+  window, 1 000 000 for them once a request is larger than 400 000; 200 000
+  for Opus 4.6, Sonnet 4.6 (1 000 000 when the requested model carries
+  `[1m]`), Haiku 4.5 and older
 - **Read by:** `transcripts.py` (`_env_float` → `_desktop_ctx_env`)
-- **Effect:** context-window size used for `CTX` of desktop app sessions,
-  which are read from the transcript and carry no window size.
+- **Effect:** window used for `CTX` of desktop app sessions, which are read
+  from the transcript and carry no window size. Set it to your size after
+  `/autocompact <size>` (for example `1000000`), or when Claude Code is older
+  than v2.1.334 and compacts at the full window.
 
 ---
 
