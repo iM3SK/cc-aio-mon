@@ -323,7 +323,13 @@ class TestUnixTerminal(unittest.TestCase):
             env = {**os.environ, "TMPDIR": td, "TERM": "xterm", "CC_AIO_MON_NO_PULSE": "1",
                    "CC_AIO_MON_NO_UPDATE_CHECK": "1", "CC_AIO_MON_FABLE_REFRESH_SEC": "0"}
             master, slave = pty.openpty()
-            before = termios.tcgetattr(slave)[3]
+            # Only what a program sets: macOS turns PENDIN on by itself.
+            mask = termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN
+
+            def flags():
+                return termios.tcgetattr(slave)[3] & mask
+
+            before = flags()
             # Not the controlling terminal: macOS revokes that one when the
             # process ends, and its settings could not be read any more.
             proc = subprocess.Popen(
@@ -331,7 +337,7 @@ class TestUnixTerminal(unittest.TestCase):
                 stderr=slave, env=env, start_new_session=True)
             try:
                 self._read_until(master, b"\x1b[?1049h")
-                self.assertNotEqual(termios.tcgetattr(slave)[3], before)
+                self.assertNotEqual(flags(), before)
                 # The monitor leads an orphaned group, where the kernel drops
                 # SIGTSTP's stop; the hand-over runs either way.
                 os.kill(proc.pid, signal.SIGTSTP)
@@ -341,7 +347,7 @@ class TestUnixTerminal(unittest.TestCase):
                 os.write(master, b"q")
                 self._read_until(master, b"\x1b[?1049l")
                 self.assertEqual(proc.wait(timeout=10), 0)
-                self.assertEqual(termios.tcgetattr(slave)[3], before)
+                self.assertEqual(flags(), before)
             finally:
                 if proc.poll() is None:
                     proc.kill()
