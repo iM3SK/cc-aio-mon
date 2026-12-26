@@ -324,10 +324,11 @@ class TestUnixTerminal(unittest.TestCase):
                    "CC_AIO_MON_NO_UPDATE_CHECK": "1", "CC_AIO_MON_FABLE_REFRESH_SEC": "0"}
             master, slave = pty.openpty()
             before = termios.tcgetattr(slave)[3]
+            # Not the controlling terminal: macOS revokes that one when the
+            # process ends, and its settings could not be read any more.
             proc = subprocess.Popen(
                 [sys.executable, str(pathlib.Path(monitor.__file__))], stdin=slave, stdout=slave,
-                stderr=slave, env=env, start_new_session=True,
-                preexec_fn=lambda: __import__("fcntl").ioctl(0, termios.TIOCSCTTY, 0))
+                stderr=slave, env=env, start_new_session=True)
             try:
                 self._read_until(master, b"\x1b[?1049h")
                 self.assertNotEqual(termios.tcgetattr(slave)[3], before)
