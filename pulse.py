@@ -26,7 +26,7 @@ Snapshot schema (keys may be None during warm-up or on errors):
     components      list    [{"name", "status", "relevant"}]
     maintenances    list    [{"name", "status", "scheduled_for", "scheduled_until",
                               "components": [..], "relevant"}]
-    latency_ms      float   last HTTPS probe round-trip; None on timeout
+    latency_ms      float   last HTTPS probe round-trip; None when it failed
     latency_p50_ms  int     median latency over recent window; None if <3 samples
     latency_p95_ms  int     p95 latency over recent window; None if <3 samples
     error           str     short error tag for UI (HTTP 503 / timeout / ...)
@@ -388,8 +388,8 @@ def _ping_api():
     """HTTPS probe to api.anthropic.com/v1/messages — returns latency_ms or None.
 
     Measures TLS handshake + HTTP round-trip (real edge latency, not just TCP).
-    Any HTTP status = endpoint responsive (401/405 expected without auth).
-    Network/TLS errors = None (real problem).
+    A 2xx-4xx status = endpoint responsive (401/405 expected without auth).
+    A 5xx status (529 overloaded included) and network/TLS errors = None.
     """
     req = urllib.request.Request(
         PROBE_URL, method="GET",
@@ -400,9 +400,9 @@ def _ping_api():
         # PROBE_URL is a hardcoded HTTPS constant; proxy env scrubbed via module-local _OPENER
         with _OPENER.open(req, timeout=PING_TIMEOUT) as resp:  # nosec B310
             resp.read(1)  # drain minimally; context manager guarantees close on exit
-    except urllib.error.HTTPError:
-        # Any HTTP status = endpoint responded (401/405/429 all fine as liveness signal)
-        return (time.monotonic() - start) * 1000.0
+    except urllib.error.HTTPError as e:
+        # 401/405/429 come from a working API; with a 5xx requests fail too.
+        return None if e.code >= 500 else (time.monotonic() - start) * 1000.0
     except (urllib.error.URLError, socket.timeout, OSError):
         return None
     return (time.monotonic() - start) * 1000.0

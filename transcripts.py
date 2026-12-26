@@ -24,10 +24,10 @@ import stat
 import sys
 import time
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 from shared import (_env_float, _num, _sanitize, _SID_RE, as_dict, claude_projects_dir,
                     HISTORY_RATE_SAMPLES, is_safe_dir, json_object, MIN_EPOCH,
-                    nonnegative_number, RESERVED_SIDS, safe_read, SECONDS_1D, SECONDS_7D,
+                    nonnegative_number, read_tail, RESERVED_SIDS, safe_read, DEAD_SESSION_TTL,
                     TRANSCRIPT_MAX_BYTES)
 
 
@@ -98,7 +98,8 @@ def _iter_safe_transcripts(claude_root, cutoff):
         if file_count > MAX_TRANSCRIPT_FILES:
             yield None
             return
-        is_subagent = "subagents" in str(jl)
+        # <project>/<session>/subagents/…: the project's own name does not count.
+        is_subagent = "subagents" in jl.relative_to(_CLAUDE_DIR).parts[1:-1]
         try:
             st = jl.lstat()
             # Reject symlinked transcript files: resolve must land inside
@@ -120,10 +121,11 @@ def _iter_safe_transcripts(claude_root, cutoff):
 
 
 def _aggregate_transcript(jl, st, sid, is_subagent, cutoff,
-                          models, active_days, daily_tokens, session_times):
+                          models, active_days, daily_tokens, session_times, counted=None):
     """Parse one transcript and mutate the four aggregate containers
     in place. Returns silently on OS / UnicodeDecodeError — caller
-    treats partial data as best-effort.
+    treats partial data as best-effort. `counted` holds the request keys of the
+    transcripts read before: a forked session repeats its parent's requests.
 
     S-P2-2 (CWE-367): TOCTOU guard via `os.fstat(fh.fileno())` vs the
     pre-open `lstat` (`st`); if the inode/device pair diverged between
@@ -188,15 +190,16 @@ def _aggregate_transcript(jl, st, sid, is_subagent, cutoff,
                     int(_num(u.get("cache_creation_input_tokens", 0))),
                     prev[5] if prev and prev[5] > 0 else ts,  # day of the request's first record
                 )
-                # Known-but-ignored fields (F-18/F-19/F-20 / SD-003/007/008):
-                # u.get("diagnostics"), u.get("inference_geo"), u.get("service_tier"),
-                # obj.get("context_management") — not needed for stats aggregation.
     except (OSError, UnicodeDecodeError):
         pass  # best-effort: keep what was read before the error
 
     # One entry per API request: Claude Code repeats a request's usage on every
     # content-block record, so summing records would count it several times.
-    for model, inp, out, cr, cw, ts in reqs.values():
+    for key, (model, inp, out, cr, cw, ts) in reqs.items():
+        if counted is not None and not key.startswith("#"):
+            if key in counted:
+                continue
+            counted.add(key)
         if model not in models:
             models[model] = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "calls": 0}
         models[model]["input"] += inp
@@ -216,12 +219,15 @@ def _aggregate_transcript(jl, st, sid, is_subagent, cutoff,
             daily_tokens[day] = daily_tokens.get(day, 0) + inp + out + cr + cw
 
 
+_PERIOD_DAYS = {"7d": 7, "30d": 30}
+
+
 def scan_transcript_stats(period="all", ttl=30.0):
     """Scan CC session transcripts, return (models, overview) tuple.
 
     models: {model_id: {"input": int, "output": int, "cache_read": int, "cache_write": int, "calls": int}}
     overview: {"sessions": int, "active_days": set, "longest_dur_ms": float,
-               "first_date": str, "daily_tokens": {date_str: int},
+               "daily_tokens": {date_str: int},
                "truncated": bool, "skipped_large": int}
 
     SIZE-003: the original 148-LOC monolith was split into three pieces:
@@ -236,23 +242,23 @@ def scan_transcript_stats(period="all", ttl=30.0):
     if cached and mono - cached["t"] < ttl:
         return cached["models"], cached["overview"]
 
+    # Whole local days, today included, like WEK: a rolling 168 hours would
+    # touch eight dates and show "8 active days" in the last 7.
     cutoff = 0
-    wall = time.time()
-    if period == "7d":
-        cutoff = wall - SECONDS_7D
-    elif period == "30d":
-        cutoff = wall - 30 * SECONDS_1D
+    if period in _PERIOD_DAYS:
+        first = datetime.now().date() - timedelta(days=_PERIOD_DAYS[period] - 1)
+        cutoff = datetime.combine(first, datetime.min.time()).timestamp()
 
     models = {}
     active_days = set()
     daily_tokens = {}
     session_times = {}  # sid -> (first_ts, last_ts)
     session_count = 0
+    counted = set()
+    empty_ov = {"sessions": 0, "active_days": set(), "longest_dur_ms": 0,
+                "daily_tokens": {}, "truncated": False, "skipped_large": 0}
 
     if not is_safe_dir(_CLAUDE_DIR):
-        empty_ov = {"sessions": 0, "active_days": set(), "longest_dur_ms": 0,
-                     "first_date": None, "daily_tokens": {}, "truncated": False,
-                     "skipped_large": 0}
         return models, empty_ov
 
     # Resolve once to establish a canonical root. Transcripts that resolve
@@ -261,9 +267,6 @@ def scan_transcript_stats(period="all", ttl=30.0):
     try:
         claude_root = _CLAUDE_DIR.resolve(strict=True)
     except (OSError, RuntimeError):
-        empty_ov = {"sessions": 0, "active_days": set(), "longest_dur_ms": 0,
-                     "first_date": None, "daily_tokens": {}, "truncated": False,
-                     "skipped_large": 0}
         return models, empty_ov
 
     _truncated = False
@@ -280,7 +283,7 @@ def scan_transcript_stats(period="all", ttl=30.0):
             session_count += 1
         _aggregate_transcript(
             jl, st, sid, is_subagent, cutoff,
-            models, active_days, daily_tokens, session_times,
+            models, active_days, daily_tokens, session_times, counted,
         )
 
     # Compute longest session duration
@@ -290,14 +293,10 @@ def scan_transcript_stats(period="all", ttl=30.0):
         if dur > longest_dur_ms:
             longest_dur_ms = dur
 
-    # First date
-    first_date = min(active_days) if active_days else None
-
     overview = {
         "sessions": session_count,
         "active_days": active_days,
         "longest_dur_ms": longest_dur_ms,
-        "first_date": first_date,
         "daily_tokens": daily_tokens,
         "truncated": _truncated,
         "skipped_large": skipped_large,
@@ -310,7 +309,6 @@ def scan_transcript_stats(period="all", ttl=30.0):
 # Session freshness and Claude Code's session registry
 # ---------------------------------------------------------------------------
 STALE_THRESHOLD = 1800  # 30 min — Claude Code emits no events during idle
-DEAD_SESSION_TTL = 172800  # 48h — auto-purge dead session files from temp dir
 
 
 # Claude Code's session registry: <config>/sessions/<pid>.json, one per running
@@ -616,7 +614,7 @@ def _new_desktop_state(path, st):
         "msgs": OrderedDict(), "first_t": 0.0, "last_t": 0.0,
         "title": "", "ai_title": "", "cwd": "", "entrypoint": "",
         "requested": "", "effort": "", "permission_mode": "",
-        "reports": [], "agents": {}, "api_start": {}, "api_time": {},
+        "reports": [], "agents": {}, "api_start": {}, "api_time": {}, "web": {},
         "built_at": None, "built": None,
     }
 
@@ -634,6 +632,7 @@ def _store_request(msgs, key, ts, model, u):
         "t": prev["t"] if prev else (ts if ts >= MIN_EPOCH else 0.0),
         "model": model,
         "speed": u.get("speed") if isinstance(u.get("speed"), str) else None,
+        "us": u.get("inference_geo") == "us",
         "in": _num(u.get("input_tokens")),
         "out": _num(u.get("output_tokens")),
         "cr": _num(u.get("cache_read_input_tokens")),
@@ -643,6 +642,22 @@ def _store_request(msgs, key, ts, model, u):
         "wsr": _num(stu.get("web_search_requests")),
         "wfr": _num(stu.get("web_fetch_requests")),
     }
+
+
+def _note_web_calls(web, rec):
+    """Add the web tool calls behind a tool result to `web` as {record id:
+    (searches, fetches)}. Claude Code runs its WebSearch and WebFetch tools
+    itself, so they never show in the request's usage.server_tool_use."""
+    res = rec.get("toolUseResult")
+    if rec.get("type") != "user" or not isinstance(res, dict):
+        return
+    if "query" in res and "searchCount" in res:
+        calls = (nonnegative_number(res["searchCount"]) or 0, 0)
+    elif "url" in res and "codeText" in res:
+        calls = (0, 1)
+    else:
+        return
+    web[rec["uuid"] if isinstance(rec.get("uuid"), str) else f"#{len(web)}"] = calls
 
 
 def _note_cost_report(reports, rec, t):
@@ -706,6 +721,7 @@ def _ingest_desktop_record(state, rec):
         _note_cost_report(state["reports"], rec, state["last_t"])
     elif rtype == "api-request" and isinstance(rec.get("id"), str) and ts >= MIN_EPOCH:
         state["api_start"].setdefault(rec["id"], ts)
+    _note_web_calls(state["web"], rec)
     launch = as_dict(rec.get("toolUseResult"))
     for key, prefix in (("agentId", "agent-"), ("runId", "")):
         if isinstance(launch.get(key), str) and _SID_RE.match(launch[key]):
@@ -754,11 +770,12 @@ def _desktop_ctx_size(state, model_id, ctx_tokens=0):
     return AUTO_COMPACT_WINDOW if ctx_tokens <= AUTO_COMPACT_WINDOW else window
 
 
-def _sum_requests(msgs, extra=(), skipped=0, unlisted=0.0, missing=0):
+def _sum_requests(msgs, extra=(), skipped=0, unlisted=0.0, missing=0, web=None):
     """Session cost breakdown over the main transcript's requests (`msgs`) and
     its subagents' (`extra`); `skipped` counts subagent files left out,
-    `unlisted` is the reported cost no request on disk accounts for and
-    `missing` the agents without a transcript that nothing accounts for."""
+    `unlisted` is the reported cost no request on disk accounts for,
+    `missing` the agents without a transcript that nothing accounts for and
+    `web` the web tool calls (_note_web_calls)."""
     sc = {k: 0 for k in ("input", "output", "cache_read", "cache_write",
                          "web_search_requests", "web_fetch_requests", "cache_1h", "cache_5m")}
     cost = {k: 0.0 for k in ("input", "output", "cache_read", "cache_write")}
@@ -777,6 +794,9 @@ def _sum_requests(msgs, extra=(), skipped=0, unlisted=0.0, missing=0):
                 sub_cost += sum(c.values())
             if not has_price(m["model"]):
                 unpriced.add(_sanitize(m["model"]) or "?")
+    for searches, fetches in (web or {}).values():
+        sc["web_search_requests"] += searches
+        sc["web_fetch_requests"] += fetches
     out = {k: int(v) for k, v in sc.items()}
     out.update({"cost_" + k: v for k, v in cost.items()})
     out["cost_total"] = sum(cost.values()) + unlisted
@@ -789,10 +809,10 @@ def _sum_requests(msgs, extra=(), skipped=0, unlisted=0.0, missing=0):
 
 
 def _request_cost(m):
-    return _usage_cost(m["model"], m["speed"], m["in"], m["out"], m["cr"], m["cw"], m["cw1h"])
+    return _usage_cost(m["model"], m["speed"], m["in"], m["out"], m["cr"], m["cw"], m["cw1h"], m["us"])
 
 
-def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0):
+def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0, web=None):
     """Snapshot-shaped dict + rate history from the parsed transcript state and
     the subagents' requests (`extra`; they count toward cost, never toward the
     context). The snapshot also carries _session_cost, the breakdown the cost
@@ -803,7 +823,8 @@ def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0):
     last = msgs[-1]
     window = _desktop_ctx_size(state, last["model"], last["in"] + last["cr"] + last["cw"])
     unlisted = sum(usd for _rep, usd in _unlisted_costs(state["reports"], [*msgs, *extra]))
-    session_cost = _sum_requests(msgs, extra, skipped, unlisted, missing)
+    session_cost = _sum_requests(msgs, extra, skipped, unlisted, missing,
+                                 {**state["web"], **(web or {})})
     timeline = [(m, (m["in"] + m["cr"] + m["cw"]) / window * 100) for m in msgs]
     if extra:
         timeline = sorted(timeline + [(m, None) for m in extra], key=lambda e: e[0]["t"])
@@ -821,6 +842,7 @@ def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0):
             # A subagent request has no share in the main context: no percentage.
             hist.append({"t": m["t"], "cost": {"total_cost_usd": cost},
                          "context_window": {} if pct is None else {"used_percentage": pct}})
+    cost_points = [{"t": e["t"], "cost": e["cost"]} for e in hist]
     cost = session_cost["cost_total"]
     ctx_tokens = last["in"] + last["cr"] + last["cw"]
     dur_ms = max(0.0, (state["last_t"] - state["first_t"]) * 1000) if state["first_t"] else 0.0
@@ -842,6 +864,8 @@ def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0):
                 "output_tokens": int(last["out"]),
                 "cache_read_input_tokens": int(last["cr"]),
                 "cache_creation_input_tokens": int(last["cw"]),
+                "cache_creation": {"ephemeral_1h_input_tokens": int(last["cw1h"])},
+                "inference_geo": "us" if last["us"] else "global",
             },
         },
         # API time covers the main conversation; older transcripts lack it.
@@ -859,6 +883,7 @@ def _build_desktop_snapshot(sid, state, mtime, extra=(), skipped=0, missing=0):
         "_origin": _origin_tag(state["entrypoint"]),
         "_mtime": mtime,
         "_session_cost": session_cost,
+        "_cost_points": cost_points,
     }
     return data, hist[-HISTORY_RATE_SAMPLES:]
 
@@ -909,7 +934,7 @@ def _read_usage_file(path, budget, files=_usage_files):
             if led is None:
                 led = {"path": key, "ident": (st.st_ino, st.st_dev), "offset": 0, "tail": b"",
                        "sig": None, "msgs": OrderedDict(), "rev": next(_ledger_rev),
-                       "last_t": 0.0, "reports": []}
+                       "last_t": 0.0, "reports": [], "web": {}}
                 fh.seek(0)
             files[key] = led
             files.move_to_end(key)
@@ -936,6 +961,7 @@ def _read_usage_file(path, budget, files=_usage_files):
             if rec is None:
                 continue
             led["last_t"] = max(led["last_t"], _parse_ts(rec.get("timestamp")))
+            _note_web_calls(led["web"], rec)
             if rec.get("type") == "assistant":
                 _ingest_usage_record(led, rec)
             elif rec.get("type") == "cost-state":
@@ -1000,6 +1026,12 @@ def _subagent_requests(ledgers, main_keys):
                 seen.add(key)
                 out.append(m)
     return out
+
+
+def _web_calls(ledgers):
+    """Web tool calls of all `ledgers`; a fork's copies count once."""
+    return {(led["path"] if key.startswith("#") else "", key): calls
+            for led in ledgers for key, calls in led["web"].items()}
 
 
 _window_files = OrderedDict()         # ledgers of transcript_costs (cost-scan thread only)
@@ -1113,7 +1145,9 @@ def load_desktop_state(sid, path):
     if state["built_at"] != built_at or state["built"] is None:
         extra = _subagent_requests(ledgers, state["msgs"])
         missing = max(0, _agents_missing(state, ledgers) - skipped)
-        state["built"] = _build_desktop_snapshot(sid, state, st.st_mtime, extra, skipped, missing)
+        state["built"] = _build_desktop_snapshot(
+            sid, state, st.st_mtime, extra, skipped, missing,
+            {k[1] if not k[0] else k: v for k, v in _web_calls(ledgers).items()})
         state["built_at"] = built_at
     elif state["built"] is not None:
         state["built"][0]["_mtime"] = st.st_mtime
@@ -1129,6 +1163,8 @@ def load_desktop_state(sid, path):
 # usage.cache_creation reports.
 _DEFAULT_PRICING = {"input": 3.0, "output": 15.0, "cache_read": 0.30, "cache_write": 3.75}  # Sonnet-tier fallback
 CACHE_WRITE_1H_MULT = 2.0
+# US-only inference: https://platform.claude.com/docs/en/manage-claude/data-residency#pricing
+US_ONLY_MULT = 1.1
 DEFAULT_CTX_WINDOW = 1_000_000  # native 1M models; 200K models set "ctx"
 # Claude Code (v2.1.334+) compacts a native 1M model at this window by default:
 # https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds
@@ -1274,19 +1310,21 @@ def _usage_key(rec, msg):
     return None
 
 
-def _usage_cost(model_id, speed, inp, out, cr, cw, cw_1h=0):
+def _usage_cost(model_id, speed, inp, out, cr, cw, cw_1h=0, us_only=False):
     """USD cost of one request, split as {input, output, cache_read,
     cache_write}. cw is every cache-creation token; cw_1h is the part written
     with the 1-hour TTL (from usage.cache_creation), priced at
-    CACHE_WRITE_1H_MULT x input instead of the 5-minute write rate."""
+    CACHE_WRITE_1H_MULT x input instead of the 5-minute write rate. us_only
+    (usage.inference_geo "us") multiplies every category by US_ONLY_MULT."""
     p = _get_pricing(model_id, speed, prompt_tokens=inp + cr + cw)
     cw_1h = max(0.0, min(cw_1h, cw))
+    per_token = (US_ONLY_MULT if us_only else 1.0) / 1_000_000
     return {
-        "input": inp * p["input"] / 1_000_000,
-        "output": out * p["output"] / 1_000_000,
-        "cache_read": cr * p["cache_read"] / 1_000_000,
+        "input": inp * p["input"] * per_token,
+        "output": out * p["output"] * per_token,
+        "cache_read": cr * p["cache_read"] * per_token,
         "cache_write": ((cw - cw_1h) * p["cache_write"]
-                        + cw_1h * p["input"] * CACHE_WRITE_1H_MULT) / 1_000_000,
+                        + cw_1h * p["input"] * CACHE_WRITE_1H_MULT) * per_token,
     }
 
 
@@ -1456,7 +1494,8 @@ def _aggregate_session_cost(data):
     extra = _subagent_requests(ledgers, led["msgs"])
     if not led["msgs"] and not extra:
         return _cache(None)
-    return _cache(_sum_requests(led["msgs"].values(), extra, skipped))
+    return _cache(_sum_requests(led["msgs"].values(), extra, skipped,
+                                web=_web_calls([led, *ledgers])))
 
 
 def session_cost_loading(data):
@@ -1466,7 +1505,7 @@ def session_cost_loading(data):
 
 
 _MODEL_ID_RE = re.compile(
-    r"^claude-(opus|sonnet|haiku|mythos|fable)-(\d+)(?:-(\d+))?$"
+    r"^claude-(opus|sonnet|haiku|mythos|fable)-(\d+)(?:-(\d+))?\Z"
 )
 
 
@@ -1494,14 +1533,17 @@ def _model_label(model_id):
 #   <claude_projects>/<proj>/<session>/subagents/agent-*.jsonl   (+ workflows/)
 # We derive that dir from the session's transcript_path (reusing the same
 # containment hardening as the title/usage scanners), sum each agent's token
-# usage, and flag "active" by recent mtime. The scan is lazy — invoked only
+# usage, and flag an agent "active" until its final answer. The scan is lazy — invoked only
 # while the modal is open — and TTL-cached, so the default dashboard never
-# pays for it. On a cache miss (every TTL while the modal is open) the read
-# still runs on the render thread; the file-size + count caps bound that cost.
+# pays for it. The file-size + count caps bound its cost.
 # ---------------------------------------------------------------------------
-_SUBAGENT_SCAN_CAP = 256              # max agent files per scan (DoS guard)
+_SUBAGENT_SCAN_CAP = 256              # max agent files read per scan, newest first (DoS guard)
 _SUBAGENT_FILE_MAX = 8 * 1024 * 1024  # skip token-sum read above this size
-_SUBAGENT_ACTIVE_WINDOW = 30.0        # mtime within N seconds == "active"
+_SUBAGENT_ACTIVE_WINDOW = 30.0        # a transcript written this recently is active in any case
+# An agent killed in the middle writes no final answer; it counts as idle after
+# this long without a write (a single step stays far below it).
+_SUBAGENT_LOST_AFTER = 1800.0
+_SUBAGENT_TAIL_BYTES = 256 * 1024     # read from an oversized transcript for its state
 _SUBAGENTS_TTL = 2.0
 _subagents_cache = {}                 # {dir_str: {"t": monotonic, "data": {...}}}
 _SUBAGENTS_CACHE_MAX = 8
@@ -1535,10 +1577,25 @@ def _subagent_files(d):
     return files
 
 
+def _agent_finished(rec, finished):
+    """Whether an agent is done after transcript record `rec`; `finished` is the
+    state before it. A final answer ends its work, a new prompt, a tool call or
+    a tool result continues it. None = the record does not say."""
+    msg = as_dict(rec.get("message"))
+    if rec.get("type") == "assistant":
+        stop = msg.get("stop_reason")
+        return None if stop is None else stop not in ("tool_use", "pause_turn")
+    if rec.get("type") == "user":
+        content = msg.get("content")
+        first = as_dict(content[0]).get("text") if isinstance(content, list) and content else content
+        return isinstance(first, str) and first.startswith("[Request interrupted")
+    return finished
+
+
 def scan_subagents(transcript_path, ttl=_SUBAGENTS_TTL):
     """Return a fan-out summary for the session's subagents, or None.
 
-    {"total": int, "active": int, "total_tokens": int,
+    {"total": int, "active": int, "total_tokens": int, "not_shown": int,
      "agents": [{"id": str, "tokens": int, "tool": str|None, "active": bool,
                  "mtime": float, "too_large": bool}, ...]}
 
@@ -1556,19 +1613,23 @@ def scan_subagents(transcript_path, ttl=_SUBAGENTS_TTL):
         return cached["data"]
 
     now = time.time()
+    live = live_session_ids()
+    session_over = bool(live) and d.parent.name not in live
+    files = []
     try:
-        files = _subagent_files(d)[:_SUBAGENT_SCAN_CAP]
+        for f in _subagent_files(d):
+            try:
+                files.append((f, f.lstat()))
+            except OSError:
+                continue
     except OSError:
         return None
+    files.sort(key=lambda e: e[1].st_mtime, reverse=True)
 
     agents = []
     total_tok = 0
     active = 0
-    for f in files:
-        try:
-            lst = f.lstat()
-        except OSError:
-            continue
+    for f, lst in files[:_SUBAGENT_SCAN_CAP]:
         # Defense-in-depth: skip a symlinked or non-regular leaf so a planted
         # symlink can't redirect the read outside the projects root, and a FIFO/
         # special file can't block the (synchronous) scan. Mirrors the
@@ -1584,11 +1645,16 @@ def scan_subagents(transcript_path, ttl=_SUBAGENTS_TTL):
         raw = safe_read(f, _SUBAGENT_FILE_MAX)
         too_large = raw is None
         seen = set()  # request keys already counted (usage repeats per content block)
+        finished = None
+        if raw is None:
+            for line in (read_tail(f, _SUBAGENT_TAIL_BYTES) or b"").splitlines():
+                finished = _agent_finished(json_object(line) or {}, finished)
         if raw is not None:
             for line in raw.decode("utf-8", errors="replace").splitlines():
                 o = json_object(line)
                 if not isinstance(o, dict):
                     continue  # valid JSON but not an object (e.g. bare array)
+                finished = _agent_finished(o, finished)
                 # Extract attributionAgent label from first matching record (F-08)
                 if attr_label is None:
                     al = o.get("attributionAgent")
@@ -1609,7 +1675,10 @@ def scan_subagents(transcript_path, ttl=_SUBAGENTS_TTL):
                 for c in (content if isinstance(content, list) else []):
                     if isinstance(c, dict) and c.get("type") == "tool_use":
                         last_tool = c.get("name")
-        is_active = (now - mt) < _SUBAGENT_ACTIVE_WINDOW
+        # Unknown state (no stop_reason, an unreadable file): recent writes only.
+        window = (0.0 if finished else _SUBAGENT_ACTIVE_WINDOW
+                  if finished is None or session_over else _SUBAGENT_LOST_AFTER)
+        is_active = (now - mt) < window
         if is_active:
             active += 1
         total_tok += tok
@@ -1621,9 +1690,10 @@ def scan_subagents(transcript_path, ttl=_SUBAGENTS_TTL):
                        "label": attr_label})
 
     agents.sort(key=lambda a: a["mtime"], reverse=True)
-    # total counts agents we actually materialised (stat/symlink-rejected files
-    # drop out), so the header and "+N more" line match the rendered list.
-    data = {"total": len(agents), "active": active,
+    # Files rejected above (symlinks, special files) drop out of the total; those
+    # over the cap stay in it and the modal names them.
+    not_shown = max(0, len(files) - _SUBAGENT_SCAN_CAP)
+    data = {"total": len(agents) + not_shown, "active": active, "not_shown": not_shown,
             "total_tokens": total_tok, "agents": agents}
 
     _subagents_cache[key] = {"t": mono, "data": data}
@@ -1631,15 +1701,5 @@ def scan_subagents(transcript_path, ttl=_SUBAGENTS_TTL):
         oldest = min((_k for _k in _subagents_cache if _k != key),
                      key=lambda kk: _subagents_cache[kk]["t"], default=None)
         if oldest is not None:
-            evicted = _subagents_cache.pop(oldest, None)
-            # Tombstone (F-07 / CACHE-09): keep last-known data for render_agents
-            # so re-opening the modal doesn't flash "Scanning…".  Only re-add when
-            # it fits within the cap; if we're still over the limit after pop the
-            # tombstone is silently dropped to enforce the hard size bound.
-            if (evicted is not None and evicted.get("data") is not None
-                    and not evicted.get("_tombstone")
-                    and len(_subagents_cache) < _SUBAGENTS_CACHE_MAX):
-                _subagents_cache[oldest] = {
-                    "t": evicted["t"], "data": evicted["data"], "_tombstone": True
-                }
+            _subagents_cache.pop(oldest, None)
     return data

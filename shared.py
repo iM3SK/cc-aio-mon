@@ -3,11 +3,13 @@
 """Shared helpers and rate calculation for monitor.py and statusline.py."""
 
 import codecs
+import errno
 import json
 import math
 import os
 import pathlib
 import re
+import signal
 import stat as _stat_mod
 import subprocess
 import sys
@@ -37,7 +39,7 @@ RESERVED_SIDS = frozenset({"rls", "stats", "pulse", FABLE_SETTINGS_STEM})
 # COM0-9, LPT0-9) case-insensitively. Opening CON.json on Windows opens the
 # console device, not a file — reject cross-platform for consistency.
 _SID_RE = re.compile(
-    r"^(?!(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$)[a-zA-Z0-9_\-]{1,128}$"
+    r"^(?!(?i:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\Z)[a-zA-Z0-9_\-]{1,128}\Z"
 )
 _ANSI_RE = re.compile(r"\033(?:\[[0-9;?]*[a-zA-Z~]|\][^\x07]*\x07)")
 MAX_FILE_SIZE = 1_048_576  # 1 MB
@@ -48,7 +50,6 @@ TRANSCRIPT_MAX_BYTES = 1024 * 1024 * 1024  # 1 GiB — cap on per-transcript rea
 # Named time constants — eliminate magic-number duplication across monitor/pulse/statusline.
 # All values are seconds (wall-clock or monotonic context depends on call site).
 SECONDS_1H = 3600
-SECONDS_5H = 5 * SECONDS_1H        # 18000 — Claude rate-limit "5-hour" window
 SECONDS_1D = 24 * SECONDS_1H       # 86400
 SECONDS_7D = 7 * SECONDS_1D        # 604800 — Claude rate-limit "7-day" window
 
@@ -57,14 +58,14 @@ DATA_DIR = pathlib.Path(tempfile.gettempdir()) / DATA_DIR_NAME
 VERSION_RE = re.compile(r'^VERSION\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 # Single source of truth for app version — imported by monitor.py, pulse.py, update.py
-VERSION = "1.21.5"
+VERSION = "1.22.0"
 
 # File-IPC contract version. Statusline writes this field on every snapshot
 # and history entry; bumped when the JSON shape changes incompatibly. Monitor's
 # load_state() gates on it: a snapshot tagged NEWER than this constant is
 # treated as unreadable (degrades to None) rather than risk misreading an
 # incompatible shape. Missing/older tags default to 0 and stay readable, so
-# pre-versioning snapshots left on disk after a git pull are tolerated.
+# pre-versioning snapshots left on disk after an update are tolerated.
 SCHEMA_VERSION = 1
 
 # Default sample window for load_history(). At ~1 statusline event/min this
@@ -122,7 +123,9 @@ def _env_float(name, default):
 WARN_PCT = _env_pct("CLAUDE_STATUS_WARN", 50.0)
 CRIT_PCT = _env_pct("CLAUDE_STATUS_CRIT", 80.0)
 # Burn rate ($/min) above which BRN turns from green to yellow (statusline + dashboard).
-WARN_BRN = _env_pct("CLAUDE_WARN_BRN", 3.0)
+WARN_BRN = _env_float("CLAUDE_WARN_BRN", 3.0)
+if not (math.isfinite(WARN_BRN) and WARN_BRN >= 0):
+    WARN_BRN = 3.0
 
 # Statusline 5HL/FBL: a value older than this renders dim with `~` instead of its
 # threshold color, so an old number never passes for a live one (one rule for both).
@@ -252,21 +255,20 @@ def load_history(sid: str, n: int = HISTORY_RATE_SAMPLES, data_dir: Optional[pat
     sid_s = str(sid)
     if not _SID_RE.match(sid_s) or sid_s in RESERVED_SIDS:
         return []
-    if not is_safe_dir(dd):
+    if not is_own_dir(dd):
         return []
     # Advisory lock: serialize read vs. statusline append/trim that holds the
     # same sidecar .lock file.  lock_file_handle() only offers exclusive locking
-    # (LOCK_EX / LK_LOCK) — no shared-lock variant exists.  Using exclusive here
-    # is safe: statusline holds the lock only during short append/trim windows,
-    # so contention is brief.  No deadlock risk: neither side nests a second
-    # common lock while holding this one.  Failure to open or lock is silently
-    # ignored (best-effort — we proceed without the lock rather than dropping
-    # valid data).
+    # — no shared-lock variant exists.  Statusline holds the lock only during
+    # short append/trim windows, so the reader (the monitor's render loop, the
+    # status line itself) waits LOCK_READ_WAIT at most and then reads without
+    # it: a line caught half-written is skipped, valid data is never dropped.
+    # No deadlock risk: neither side nests a second common lock.
     _lf = None
     _locked = False
     try:
         _lf = open(dd / f"{sid_s}.jsonl.lock", "a", encoding="utf-8")
-        _locked = lock_file_handle(_lf)
+        _locked = lock_file_handle(_lf, LOCK_READ_WAIT)
     except OSError:
         pass
     try:
@@ -335,8 +337,11 @@ def read_tail(path, max_bytes: int) -> Optional[bytes]:
 
 
 def _sanitize(s):
-    """Strip control characters and bidi overrides to prevent terminal escape injection."""
+    """Strip control characters and bidi overrides to prevent terminal escape
+    injection. Half of an emoji (a lone surrogate, e.g. a title cut in the
+    middle of one) cannot be encoded as UTF-8 and becomes U+FFFD."""
     s = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(s))
+    s = re.sub(r"[\ud800-\udfff]", "\ufffd", s)
     return re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", s)
 
 
@@ -362,8 +367,10 @@ def f_tok(n):
         return f"{int(n):,}"
     if n < 100_000:
         return f"{n / 1000:.1f}k"
-    if n < 1_000_000:
+    if n < 999_500:
         return f"{n / 1000:.0f}k"
+    if n < 9_950_000:
+        return f"{n / 1_000_000:.1f}".replace(".0", "") + "M"
     return f"{n / 1_000_000:.0f}M"
 
 
@@ -461,6 +468,155 @@ def is_safe_dir(p):
     return True
 
 
+def is_own_dir(p):
+    """is_safe_dir() that, on Unix, also belongs to the current user. The data
+    folder sits in a temp folder every account can write to, so one created by
+    somebody else must not be read either: its numbers could be made up."""
+    if not is_safe_dir(p):
+        return False
+    if sys.platform != "win32" and hasattr(os, "geteuid"):
+        try:
+            return p.stat().st_uid == os.geteuid()
+        except OSError:
+            return False
+    return True
+
+
+FUTURE_SLACK = 60  # seconds a file time may lead the clock before it counts as wrong
+
+
+def snapshot_time(mtime, now=None) -> float:
+    """`mtime` of a snapshot for ranking by age, 0.0 when it lies in the future.
+    After a clock that ran ahead is set back, such a file would otherwise beat
+    every newer one until the clock reaches it."""
+    now = time.time() if now is None else now
+    return mtime if mtime <= now + FUTURE_SLACK else 0.0
+
+
+def stamp_limits(rate_limits, previous, now) -> dict:
+    """When each rate-limit window got its current numbers: {window: {"at",
+    "used_percentage", "resets_at"}}. `previous` is the last result for the same
+    session. Claude Code also redraws an idle session, with the limits that
+    session saw last; numbers that did not change keep their first time, so a
+    fresh file cannot pass them off as new."""
+    seen = {k: v for k, v in as_dict(previous).items() if as_dict(v)}
+    for key, window in as_dict(rate_limits).items():
+        window = as_dict(window)
+        if not window:
+            continue
+        values = {"used_percentage": _num(window.get("used_percentage")),
+                  "resets_at": _num(window.get("resets_at"))}
+        last = as_dict(seen.get(key))
+        if {k: last.get(k) for k in values} != values or not 0 < _num(last.get("at")) <= now:
+            seen[key] = dict(values, at=now)
+    return seen
+
+
+LIMITS_SEEN_KEY = "_limits_seen"  # snapshot field with the stamp_limits() result
+_limits_memo: dict = {}  # path -> (mtime_ns, size, rate_limits, seen)
+
+
+def account_rate_limits(data_dir, now=None, own=None, skip_sid=None):
+    """(rate_limits, times) for the account, (None, None) when nobody knows them.
+
+    The limits are per account, every session's snapshot holds what that session
+    saw last. Each window comes from the session whose numbers changed last;
+    `times` holds per window the last write that still showed them, None when
+    it is unknown (read it with window_time()). A window the newest source no
+    longer has is dropped once it is STALE_DIM_SEC older: another plan or
+    account. `own` = (rate_limits, stamp_limits()) of the event being drawn,
+    `skip_sid` the session whose snapshot it replaces."""
+    now = time.time() if now is None else now
+    found, memo = [], {}
+    if own and as_dict(own[0]):
+        found.append((now, own[0], own[1]))
+    try:
+        files = list(data_dir.glob("*.json")) if is_own_dir(data_dir) else []
+    except OSError:
+        files = []
+    for f in files:
+        if f.stem in RESERVED_SIDS or f.stem == skip_sid or not _SID_RE.match(f.stem):
+            continue
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        hit = _limits_memo.get(str(f))
+        if hit is None or hit[:2] != (st.st_mtime_ns, st.st_size):
+            snap = json_object(safe_read(f, MAX_FILE_SIZE))
+            if snap is None or not schema_readable(snap):
+                snap = {}
+            hit = (st.st_mtime_ns, st.st_size, as_dict(snap.get("rate_limits")),
+                   as_dict(snap.get(LIMITS_SEEN_KEY)))
+        memo[str(f)] = hit
+        if hit[2]:
+            found.append((snapshot_time(st.st_mtime, now), hit[2], hit[3]))
+    _limits_memo.clear()
+    _limits_memo.update(memo)
+    best: dict = {}
+    for written, rl, seen in found:
+        for key, window in rl.items():
+            if not as_dict(window):
+                continue
+            at = snapshot_time(_num(as_dict(as_dict(seen).get(key)).get("at")), now) or written
+            if key in best and window == best[key][2]:
+                best[key] = (max(at, best[key][0]), max(written, best[key][1]), window)
+            elif key not in best or (at, written) > best[key][:2]:
+                best[key] = (at, written, window)
+    if not best:
+        return None, None
+    latest, latest_rl, _ = max(found, key=lambda source: source[0])
+    kept = {k: v for k, v in best.items()
+            if as_dict(latest_rl.get(k)) or latest - v[1] <= STALE_DIM_SEC}
+    if not kept:
+        return None, None
+    return {k: v[2] for k, v in kept.items()}, {k: v[1] or None for k, v in kept.items()}
+
+
+def window_time(times, key):
+    """The time of one window: `times` is a dict per window or one number for
+    all of them. None when it is unknown."""
+    return (_num(times.get(key) if isinstance(times, dict) else times, 0) or None)
+
+
+DEAD_SESSION_TTL = 2 * SECONDS_1D                # a dead session's snapshot
+HISTORY_RETENTION_SEC = SECONDS_7D + SECONDS_1D  # its history: until it cannot change WEK
+_PURGE_STAMP = "purge.stamp"
+
+
+def purge_data_dir(data_dir, now=None, every: float = 0) -> None:
+    """Delete what no screen can use any more: orphaned temp files, snapshots
+    after DEAD_SESSION_TTL, histories after HISTORY_RETENTION_SEC (7 days of WEK
+    plus one for a DST change) and the lock files they leave behind. `every` > 0
+    limits the work to once per that many seconds across all processes."""
+    now = time.time() if now is None else now
+    if not is_own_dir(data_dir):
+        return
+    if every > 0:
+        stamp = data_dir / _PURGE_STAMP
+        try:
+            if 0 <= now - stamp.stat().st_mtime < every:
+                return
+        except OSError:
+            pass
+        if not atomic_write_text(stamp, ""):
+            return
+    for pattern, ttl in (("*.tmp", 60), ("*.json", DEAD_SESSION_TTL),
+                         ("*.jsonl", HISTORY_RETENTION_SEC), ("*.jsonl.lock", SECONDS_1H)):
+        for f in data_dir.glob(pattern):
+            if pattern != "*.tmp":
+                sid = f.name.split(".", 1)[0]
+                if sid in RESERVED_SIDS or not _SID_RE.match(sid):
+                    continue
+            try:
+                if pattern == "*.jsonl.lock" and f.with_suffix("").exists():
+                    continue
+                if now - f.stat().st_mtime > ttl:
+                    f.unlink()
+            except OSError:
+                pass
+
+
 def ensure_data_dir(d):
     """Create data dir with 0o700 and verify safety. Returns True if usable.
 
@@ -488,15 +644,8 @@ def ensure_data_dir(d):
                 os.chmod(d, 0o700)
         except OSError:
             pass
-        # UID ownership guard (S-P2-1): refuse to use a directory created by
-        # another user. `os.geteuid` is Unix-only and platform-guarded.
-        if hasattr(os, "geteuid"):
-            try:
-                if d.stat().st_uid != os.geteuid():
-                    return False
-            except OSError:
-                return False
-    return True
+    # UID ownership guard (S-P2-1): refuse a directory created by another user.
+    return is_own_dir(d)
 
 
 _CHANGELOG_ENTRY_RE_TEMPLATE = r"## v{}\b.*?(?=\n## v|\Z)"
@@ -523,6 +672,7 @@ _GIT_ENV_WHITELIST = (
     "TEMP", "TMP", "TMPDIR",
     "LANG", "LC_ALL", "LC_CTYPE",
     "APPDATA", "LOCALAPPDATA",  # git-for-windows config lookup
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID",  # an ssh origin whose key only the agent holds
 )
 
 
@@ -565,30 +715,80 @@ _GIT_BIN = which_abs("git")
 
 def run_git(args: Iterable[str], cwd, timeout: float = 15) -> "subprocess.CompletedProcess[str]":
     """Safe git invocation with minimal env whitelist.
-    Returns subprocess.CompletedProcess. Raises FileNotFoundError if git missing."""
+    Returns subprocess.CompletedProcess. Raises FileNotFoundError if git missing
+    and subprocess.TimeoutExpired after `timeout` seconds. On Windows the
+    timeout ends git's children too: a git-remote-https stuck on the network
+    keeps the output pipe open, and subprocess.run() would wait for it.
+    The clean-up adds a few seconds at most."""
     if _GIT_BIN is None:
         raise FileNotFoundError("git executable not found on PATH")
-    return subprocess.run(
-        [_GIT_BIN] + list(args),
-        cwd=cwd, capture_output=True, text=True,
-        encoding="utf-8", errors="replace",
-        timeout=timeout, env=_git_env(),
+    argv = [_GIT_BIN] + list(args)
+    proc = subprocess.Popen(
+        argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", env=_git_env(),
     )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:  # timeout, Ctrl+C
+        if sys.platform == "win32":
+            kill_process_tree(proc)
+        else:  # git ends its own children on SIGTERM; its session keeps the terminal
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        try:
+            proc.communicate(timeout=2)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-# Canonical upstream for self-update. verify_origin_remote() pins `git pull`
+def kill_process_tree(proc) -> None:
+    """Kill `proc` and everything it started. On Unix `proc` must lead its own
+    session (start_new_session=True)."""
+    try:
+        if sys.platform == "win32":
+            # Full path: a bare "taskkill" is also looked up in the current directory.
+            taskkill = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows",
+                                    "System32", "taskkill.exe")
+            subprocess.run([taskkill, "/PID", str(proc.pid), "/T", "/F"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+# Canonical upstream for self-update. verify_origin_remote() pins the update
 # to this repo so a rewritten origin can't feed the self-updater foreign code.
 # Forks: set CC_AIO_MON_REMOTE to your remote URL to keep self-update working.
 _CANONICAL_REMOTE_RE = re.compile(
     r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-    r"iM3SK/cc-aio-mon(?:\.git)?/?$",
+    r"iM3SK/cc-aio-mon(?:\.git)?/?\Z",
     re.IGNORECASE,
 )
 
 
+def redact_urls(text) -> str:
+    """Hide credentials in the URLs of a message: everything before the host
+    ("https://<token>@host") except the plain `git@` user, and a query string."""
+    text = re.sub(r"(?<=://)(?!git@)[^/\s]*@", "***@", str(text))
+    return re.sub(r"(://[^\s?]*)\?\S*", r"\1?***", text)
+
+
 def verify_origin_remote(repo_root) -> Optional[str]:
     """Return None when `origin` points at the canonical repo (or matches the
-    CC_AIO_MON_REMOTE override exactly), else a short problem description."""
+    CC_AIO_MON_REMOTE override exactly), else a short problem description with
+    credentials left out."""
     try:
         r = run_git(["remote", "get-url", "origin"], cwd=repo_root)
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -599,11 +799,12 @@ def verify_origin_remote(repo_root) -> Optional[str]:
     override = os.environ.get("CC_AIO_MON_REMOTE", "").strip()
     if override:
         if not re.match(r"^(?:https://|ssh://git@|git@)", override):
-            return f"CC_AIO_MON_REMOTE must be an https or ssh git URL, got: {override}"
-        return None if url == override else f"origin is {url}, expected {override}"
+            return f"CC_AIO_MON_REMOTE must be an https or ssh git URL, got: {redact_urls(override)}"
+        return (None if url == override
+                else f"origin is {redact_urls(url)}, expected {redact_urls(override)}")
     if _CANONICAL_REMOTE_RE.match(url):
         return None
-    return f"unexpected origin URL: {url}"
+    return f"unexpected origin URL: {redact_urls(url)}"
 
 
 # ---------------------------------------------------------------------------
@@ -682,26 +883,36 @@ def git_current_branch(git: GitRunner) -> str:
 
 def git_tracked_changes(git: GitRunner) -> str:
     """``git status --porcelain -uno`` output; blank when tracked files are
-    clean. Untracked files are ignored — they do not affect ``git pull``."""
+    clean. Untracked files are ignored — they do not affect a fast-forward."""
     r = git(["status", "--porcelain", "-uno"])
     if r.returncode != 0:
         raise RuntimeError("Could not verify working tree")
     return r.stdout
 
 
-def git_ahead_behind(git: GitRunner) -> Tuple[int, int]:
-    """``(ahead, behind)`` of HEAD relative to origin/main. Output that is not
+def git_ahead_behind(git: GitRunner, ref: str = "origin/main") -> Tuple[int, int]:
+    """``(ahead, behind)`` of HEAD relative to ``ref``. Output that is not
     two counts raises ValueError (parse_ahead_behind)."""
-    r = git(["rev-list", "--left-right", "--count", "HEAD...origin/main"])
+    r = git(["rev-list", "--left-right", "--count", f"HEAD...{ref}"])
     if r.returncode != 0:
         raise RuntimeError("Failed to compare commits")
     return parse_ahead_behind(r.stdout)
 
 
-def git_remote_version(git: GitRunner) -> str:
-    """VERSION of origin/main's shared.py, read with the same VERSION_RE as
+def git_remote_commit(git: GitRunner) -> str:
+    """Object ID origin/main points at. An update reads the version, the commit
+    list and the changelog from this one commit and installs exactly it, even
+    when another fetch moves origin/main in the meantime."""
+    r = git(["rev-parse", "--verify", "origin/main^{commit}"])
+    if r.returncode != 0:
+        raise RuntimeError("Could not read origin/main")
+    return parse_commit_id(r.stdout)
+
+
+def git_remote_version(git: GitRunner, ref: str = "origin/main") -> str:
+    """VERSION of shared.py at ``ref``, read with the same VERSION_RE as
     the local file. Comes from the remote: sanitize it before display."""
-    r = git(["show", "origin/main:shared.py"])
+    r = git(["show", f"{ref}:shared.py"])
     if r.returncode != 0:
         raise RuntimeError("Failed to read remote shared.py")
     m = VERSION_RE.search(r.stdout)
@@ -710,22 +921,24 @@ def git_remote_version(git: GitRunner) -> str:
     return m.group(1)
 
 
-def git_new_commits(git: GitRunner, max_count: Optional[int] = None) -> List[str]:
-    """One-line subjects of the origin/main commits that HEAD lacks, newest
+def git_new_commits(git: GitRunner, max_count: Optional[int] = None,
+                    ref: str = "origin/main") -> List[str]:
+    """One-line subjects of the commits up to ``ref`` that HEAD lacks, newest
     first. Come from the remote: sanitize them before display."""
     args = ["log", "--oneline"]
     if max_count is not None:
         args.append(f"--max-count={max_count}")
-    r = git(args + ["HEAD..origin/main"])
+    r = git(args + [f"HEAD..{ref}"])
     if r.returncode != 0:
         raise RuntimeError("Failed to read new commits")
     return [line for line in r.stdout.strip().split("\n") if line]
 
 
-def git_remote_changelog_entry(git: GitRunner, version: str, max_lines: Optional[int] = None) -> str:
-    """The ``## v{version}`` section of origin/main's CHANGELOG.md, "" when
+def git_remote_changelog_entry(git: GitRunner, version: str, max_lines: Optional[int] = None,
+                               ref: str = "origin/main") -> str:
+    """The ``## v{version}`` section of CHANGELOG.md at ``ref``, "" when
     the file has none. Comes from the remote: sanitize it before display."""
-    r = git(["show", "origin/main:CHANGELOG.md"])
+    r = git(["show", f"{ref}:CHANGELOG.md"])
     if r.returncode != 0:
         raise RuntimeError("Failed to read remote changelog")
     return extract_changelog_entry(r.stdout, version, max_lines=max_lines)
@@ -740,11 +953,31 @@ def git_head_commit(git: GitRunner) -> str:
     return parse_commit_id(r.stdout)
 
 
-def git_pull_ff_only(git: GitRunner) -> None:
-    """``git pull --ff-only origin main``: fast-forward or fail, never merge."""
-    r = git(["pull", "--ff-only", "origin", "main"])
+def git_fast_forward(git: GitRunner, commit: str) -> None:
+    """``git merge --ff-only <commit>``: move to exactly this fetched commit or
+    fail, never create a merge."""
+    r = git(["merge", "--ff-only", parse_commit_id(commit)])
     if r.returncode != 0:
-        raise RuntimeError("git pull failed")
+        raise RuntimeError("git fast-forward failed")
+
+
+def parse_version(ver_str) -> Tuple[int, ...]:
+    """Parse version string to comparable tuple, ignoring non-numeric suffixes."""
+    parts = []
+    for p in str(ver_str).split("."):
+        m = re.match(r"(\d+)", p)
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts)
+
+
+def is_downgrade(current, offered) -> bool:
+    """True when version ``offered`` is lower than ``current`` (1.2 == 1.2.0)."""
+    a, b = parse_version(current), parse_version(offered)
+    n = max(len(a), len(b))
+    return b + (0,) * (n - len(b)) < a + (0,) * (n - len(a))
+
+
+REPLACE_WAIT = 0.25  # seconds _replace_file keeps trying on Windows
 
 
 def rotate_crash_log(path: pathlib.Path, max_bytes: int = MAX_FILE_SIZE, always: bool = False) -> None:
@@ -776,6 +1009,21 @@ def rotate_crash_log(path: pathlib.Path, max_bytes: int = MAX_FILE_SIZE, always:
         pass
 
 
+def _replace_file(src: pathlib.Path, target: pathlib.Path) -> None:
+    """``src.replace(target)``. Windows refuses it while another process has the
+    target open (the monitor reading a snapshot), which lasts a few
+    milliseconds, so it is tried again for up to REPLACE_WAIT seconds."""
+    deadline = time.monotonic() + REPLACE_WAIT
+    while True:
+        try:
+            src.replace(target)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def atomic_write_text(target, data, *, writelines: bool = False) -> bool:
     """Atomically write UTF-8 text to ``target`` via an unpredictable temp file
     in the same directory, then ``os.replace()`` onto the target (a same-
@@ -805,7 +1053,7 @@ def atomic_write_text(target, data, *, writelines: bool = False) -> bool:
         else:
             fd.write(data)
         fd.close()
-        pathlib.Path(fd.name).replace(target)
+        _replace_file(pathlib.Path(fd.name), target)
         return True
     except OSError:
         if fd is not None:
@@ -869,25 +1117,36 @@ def acquire_singleton_lock(lock_path) -> Optional[IO]:
     return fh
 
 
-def lock_file_handle(fh) -> bool:
-    """Blocking advisory exclusive lock on an open file handle.
+LOCK_WAIT = 2.0        # seconds a history writer waits for the lock
+LOCK_READ_WAIT = 0.05  # and a reader, which can do without it
+
+
+def lock_file_handle(fh, timeout: float = LOCK_WAIT) -> bool:
+    """Advisory exclusive lock on an open file handle, waiting `timeout` seconds
+    at most.
 
     Used to serialize short critical sections across processes (e.g. the
     statusline history append vs. its read→rewrite trim). Returns True when
-    the lock is held; False when the platform refused it — callers proceed
-    unlocked as best effort. Pair with unlock_file_handle().
+    the lock is held; False when another process kept it for the whole wait or
+    the platform refused it — callers proceed unlocked as best effort. Polled
+    every few milliseconds: the blocking calls retry only once a second on
+    Windows and wait without a limit on Unix. Pair with unlock_file_handle().
     """
-    try:
-        if sys.platform == "win32":
-            # Lock byte 0 — locking a range past EOF is allowed on Windows,
-            # so an empty sidecar lock file works without a placeholder byte.
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        return True
-    except OSError:
-        return False
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if sys.platform == "win32":
+                # Lock byte 0 — locking a range past EOF is allowed on Windows,
+                # so an empty sidecar lock file works without a placeholder byte.
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
+                return False
+        time.sleep(0.005)
 
 
 def unlock_file_handle(fh) -> None:

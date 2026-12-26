@@ -57,10 +57,10 @@ from datetime import datetime, timedelta
 
 from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read, schema_readable, f_tok, f_cost, f_dur, f_cd,
                     nonnegative_number, f_cost_value,
-                    char_width, ellipsize as _ellipsize, is_safe_dir, ensure_data_dir, ensure_utf8_stdout, run_git,
+                    char_width, ellipsize as _ellipsize, is_own_dir, ensure_data_dir, ensure_utf8_stdout, run_git,
                     load_history as _shared_load_history,
                     _SID_RE, _ANSI_RE, MAX_FILE_SIZE, HISTORY_AGGREGATE_MAX, TRANSCRIPT_MAX_BYTES,
-                    SECONDS_1H, SECONDS_1D, SECONDS_7D,
+                    SECONDS_1H, SECONDS_1D,
                     HISTORY_RATE_SAMPLES,
                     WARN_PCT, CRIT_PCT,
                     DATA_DIR, VERSION, SCHEMA_VERSION,
@@ -68,8 +68,9 @@ from shared import (as_dict, json_object, calc_rates, _num, _sanitize, safe_read
                     badge_context_suffix, effort_level, context_tokens,
                     check_syntax_after_pull, verify_origin_remote,
                     git_current_branch, git_tracked_changes, git_ahead_behind, git_remote_version,
-                    git_new_commits, git_remote_changelog_entry, git_head_commit, git_pull_ff_only,
-                    rotate_crash_log, acquire_singleton_lock,
+                    git_new_commits, git_remote_changelog_entry, git_head_commit, git_remote_commit,
+                    git_fast_forward, is_downgrade,
+                    rotate_crash_log, acquire_singleton_lock, purge_data_dir, account_rate_limits, window_time,
                     read_fable_weekly, fable_display_state, STALE_DIM_SEC,
                     FABLE_MAX_AGE, read_account_limits, spawn_usage_refresh,
                     E, R, B, C_RED, C_GRN, C_YEL, C_ORN, C_TEAL, C_CYN, C_BLU, C_NAV,
@@ -284,6 +285,9 @@ else:
     # so its bytes are NEVER surfaced as standalone keys — which would close the
     # open modal and snap back to the dashboard ("main screen" symptom).
     _esc_buf = [""]
+    # A lone ESC is the Esc key once nothing has followed it for this long.
+    _ESC_WAIT = 0.3
+    _esc_since = [0.0]
 
     def _resolve_esc():
         """Interpret the buffered escape sequence. Returns a nav token when it
@@ -339,12 +343,16 @@ else:
             return k
         ch = _next_char()
         if not ch:
+            if _esc_buf[0] == "\x1b" and time.monotonic() - _esc_since[0] >= _ESC_WAIT:
+                _esc_buf[0] = ""
+                return "\x1b"
             return None
         if _esc_buf[0]:  # mid-sequence from a previous (split) read
             _esc_buf[0] += ch
             return _resolve_esc()
         if ch == "\x1b":
             _esc_buf[0] = "\x1b"
+            _esc_since[0] = time.monotonic()
             # Fast path: pull immediately-available bytes so atomic sequences
             # resolve in this one call; anything not yet arrived stays buffered.
             for _ in range(32):
@@ -383,6 +391,7 @@ else:
 
 # ---------------------------------------------------------------------------
 # ANSI — E, R, B, C_RED..C_DIM imported from shared.py
+BG_BAR = E + "48;2;59;66;82m"  # nord1 — header/bar background
 # ---------------------------------------------------------------------------
 HIDE_CUR = E + "?25l"
 SHOW_CUR = E + "?25h"
@@ -398,8 +407,6 @@ HOME = E + "H"
 EL = E + "K"
 SYNC_ON = E + "?2026h"
 SYNC_OFF = E + "?2026l"
-
-BG_BAR = E + "48;2;59;66;82m"  # nord1 — header/bar background
 
 
 # WARN_PCT/CRIT_PCT imported from shared.py (SSoT; previously parsed per module)
@@ -534,6 +541,7 @@ _RL_ROWS = (
     ("five_hour", "5HL", "5-Hour Rate Limit"),
     ("fable", "FBL", "Fable Weekly Pool"),
     ("seven_day", "7DL", "7-Day Rate Limit"),
+    ("spend_limit", "SPL", "Spend Limit (company gateway)"),
 )
 
 
@@ -581,7 +589,8 @@ def collect_warnings(data, cpm, xpm):
 # ---------------------------------------------------------------------------
 # Guarded by _cost_cache_lock: read by the render thread, written by cost-scan
 # daemon thread (_cost_scan_worker). Mirrors the _rls_data_lock pattern.
-_cost_cache = {"t": 0.0, "today": 0.0, "week": 0.0, "est": False}  # est: part is a transcript estimate
+# est: part is a transcript estimate; None instead of a sum: the last scan failed.
+_cost_cache = {"t": 0.0, "today": 0.0, "week": 0.0, "est": False}
 _cost_cache_lock = threading.Lock()
 
 
@@ -592,7 +601,8 @@ _REPO_ROOT = pathlib.Path(__file__).parent.resolve()
 _RLS_TTL = SECONDS_1H  # check once per hour
 _RLS_ERR_TTL = 300      # retry sooner (5 min) after error/timeout
 _RLS_BLINK_INTERVAL = 0.5
-_rls_cache = {"t": -_RLS_TTL, "status": None, "remote_ver": None}
+_RLS_OPEN_TTL = 60      # and when the update manager is opened
+_rls_cache = {"t": -_RLS_TTL, "status": None, "remote_ver": None, "commit": None}
 _rls_lock = threading.Lock()       # worker-spawn coordination (one check at a time)
 _rls_data_lock = threading.Lock()  # cache field coherence across read/write threads
 _rls_blink_last = 0.0
@@ -605,25 +615,23 @@ def _rls_snapshot():
         return dict(_rls_cache)
 
 
-def _rls_write(status, remote_ver=None):
-    """Thread-safe write of all three _rls_cache fields in one critical section."""
+def _rls_write(status, remote_ver=None, commit=None):
+    """Thread-safe write of all _rls_cache fields in one critical section.
+    `commit` is the one `remote_ver` was read from: the update manager shows and
+    installs exactly it."""
     with _rls_data_lock:
         _rls_cache["t"] = time.monotonic()
         _rls_cache["status"] = status
         _rls_cache["remote_ver"] = remote_ver
-def _parse_version(ver_str):
-    """Parse version string to comparable tuple, ignoring non-numeric suffixes."""
-    parts = []
-    for p in ver_str.split("."):
-        m = re.match(r"(\d+)", p)
-        parts.append(int(m.group(1)) if m else 0)
-    return tuple(parts)
+        _rls_cache["commit"] = commit
 
 
 def _rls_check_worker():
     """Background worker: git fetch + compare VERSION. Writes result atomically.
     Uses shared.run_git for consistent env whitelist (blocks GIT_SSH_COMMAND / LD_PRELOAD).
-    Writes via _rls_write() to keep three fields coherent under _rls_data_lock."""
+    Writes via _rls_write() to keep the fields coherent under _rls_data_lock."""
+    def git(args):
+        return run_git(args, cwd=_REPO_ROOT, timeout=15)
     try:
         r = run_git(["fetch", "origin", "main"], cwd=_REPO_ROOT, timeout=15)
         if r.returncode != 0:
@@ -632,12 +640,10 @@ def _rls_check_worker():
         # A git failure raises RuntimeError -> "error"; a missing git or a
         # timeout keeps its own status (run_git raises, no _git_cmd mapping).
         # SEC: origin/main content is shown in the RLS line and update modal.
-        remote_ver = _sanitize(git_remote_version(
-            lambda args: run_git(args, cwd=_REPO_ROOT, timeout=15)))
-        local_t = _parse_version(VERSION)
-        remote_t = _parse_version(remote_ver)
-        status = "update" if remote_t > local_t else "ok"
-        _rls_write(status, remote_ver=remote_ver)
+        commit = git_remote_commit(git)
+        remote_ver = _sanitize(git_remote_version(git, commit))
+        status = "update" if is_downgrade(remote_ver, VERSION) else "ok"
+        _rls_write(status, remote_ver=remote_ver, commit=commit)
     except FileNotFoundError:
         _rls_write("no_git")
     except subprocess.TimeoutExpired:
@@ -648,17 +654,22 @@ def _rls_check_worker():
         _rls_lock.release()
 
 
-def _rls_maybe_check():
-    """Trigger background check if TTL expired. Non-blocking.
+def _rls_check_off():
+    return os.environ.get("CC_AIO_MON_NO_UPDATE_CHECK") == "1"
+
+
+def _rls_maybe_check(max_age=_RLS_TTL):
+    """Trigger background check if the last one is older than `max_age` (or an
+    error is older than _RLS_ERR_TTL). Non-blocking.
 
     Lock ownership: acquired here, released by _rls_check_worker's `finally`
     OR here if the Thread spawn itself fails. Worker must not return
     without releasing. Keep in sync with `_rls_check_worker` finally block.
     """
-    if os.environ.get("CC_AIO_MON_NO_UPDATE_CHECK") == "1":
+    if _rls_check_off():
         return
     snap = _rls_snapshot()
-    ttl = _RLS_ERR_TTL if snap["status"] in ("error", "timeout") else _RLS_TTL
+    ttl = min(max_age, _RLS_ERR_TTL if snap["status"] in ("error", "timeout") else _RLS_TTL)
     if time.monotonic() - snap["t"] < ttl:
         return
     if not _rls_lock.acquire(blocking=False):
@@ -721,7 +732,7 @@ def _cost_window_starts():
 def calc_cross_session_costs(counted=None):
     """Aggregate cost for today and this week across all sessions with a
     statusline history. Their IDs are added to the set `counted`."""
-    if not DATA_DIR.exists() or not is_safe_dir(DATA_DIR):
+    if not is_own_dir(DATA_DIR):
         return 0.0, 0.0
     today_start, week_start = _cost_window_starts()
     today_total = 0.0
@@ -764,8 +775,7 @@ _cost_scan_lock = threading.Lock()
 def _cost_scan_worker():
     """Off-thread cross-session cost aggregation: statusline histories, plus
     an estimate for sessions that have none (desktop app). Writes _cost_cache.
-    On any OS/IO error the cache is updated with sentinel -1.0 values so the
-    UI can distinguish 'error' from 'not yet computed' (F-04 / CACHE-04)."""
+    After an error the sums are None, which the dashboard shows as n/a."""
     try:
         counted = set()
         today, week = calc_cross_session_costs(counted)
@@ -773,9 +783,9 @@ def _cost_scan_worker():
         with _cost_cache_lock:
             _cost_cache.update({"t": time.monotonic(), "today": today + est_today,
                                 "week": week + est_week, "est": est_week > 0})
-    except (OSError, Exception):  # noqa: BLE001 — best-effort background worker
+    except Exception:  # noqa: BLE001 — best-effort background worker
         with _cost_cache_lock:
-            _cost_cache.update({"t": time.monotonic(), "today": -1.0, "week": -1.0})
+            _cost_cache.update({"t": time.monotonic(), "today": None, "week": None})
 
 
 def _cost_refresh_async(ttl=30.0):
@@ -853,42 +863,11 @@ def _cli_session_stale(sid, snap_mtime, now):
     return idle and sid not in transcripts.live_session_ids()
 
 
-# Session history outlives its snapshot until it can no longer change WEK.
-HISTORY_RETENTION_SEC = SECONDS_7D + SECONDS_1D
-
-
 def list_sessions():
-    if not DATA_DIR.exists() or not is_safe_dir(DATA_DIR):
+    if not is_own_dir(DATA_DIR):
         return []
     now = time.time()
-    # Clean up stale .tmp files (orphans from crashed writes)
-    for tmp in DATA_DIR.glob("*.tmp"):
-        try:
-            if now - tmp.stat().st_mtime > 60:
-                tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-    # Auto-purge dead sessions: the snapshot after 48h; its history only once
-    # it can no longer reach the rolling 7-day WEK window (plus a day of margin
-    # for DST), so WEK still counts sessions that ended 2-7 days ago.
-    for f in DATA_DIR.glob("*.json"):
-        sid = f.stem
-        if sid in RESERVED_SIDS or not _SID_RE.match(sid):
-            continue
-        try:
-            if now - f.stat().st_mtime > transcripts.DEAD_SESSION_TTL:
-                f.unlink(missing_ok=True)
-        except OSError:
-            pass
-    for h in DATA_DIR.glob("*.jsonl"):
-        sid = h.stem
-        if sid in RESERVED_SIDS or not _SID_RE.match(sid):
-            continue
-        try:
-            if now - h.stat().st_mtime > HISTORY_RETENTION_SEC:
-                h.unlink(missing_ok=True)
-        except OSError:
-            pass
+    purge_data_dir(DATA_DIR, now)
     sessions = []
     for f in DATA_DIR.glob("*.json"):
         sid = f.stem
@@ -939,7 +918,7 @@ def load_state(sid):
     # list_sessions / load_history already do.
     if sid in RESERVED_SIDS or not _SID_RE.match(str(sid)):
         return None
-    if not is_safe_dir(DATA_DIR):
+    if not is_own_dir(DATA_DIR):
         return None
     raw = safe_read(DATA_DIR / f"{sid}.json", MAX_FILE_SIZE)
     if raw is None:
@@ -952,7 +931,7 @@ def load_state(sid):
     # possible briefly mid self-update before the monitor restarts — may have
     # an incompatible shape, so treat it as unreadable (degrade to None) rather
     # than risk misreading fields. A missing/older tag (pre-versioning snapshots
-    # left on disk after a git pull) defaults to 0 and stays readable.
+    # left on disk after an update) defaults to 0 and stays readable.
     if (isinstance(d, dict) and isinstance(d.get("_schema_version"), int)
             and d["_schema_version"] > SCHEMA_VERSION):
         return None
@@ -960,12 +939,10 @@ def load_state(sid):
 
 
 # Account-wide rate limits — 5H/7D are PER-ACCOUNT (shared across all sessions),
-# but each session's statusline writes them only into its own snapshot, and an
-# idle session's snapshot freezes (statusline runs only when Claude Code emits a
-# status-line event for that session). Reading rate_limits from the currently
-# viewed session therefore shows stale/pre-reset values whenever a *different*
-# session was more recently active. Source the freshest snapshot (max mtime)
-# across all sessions instead — the only account-correct value. CAVEAT: snapshots
+# but each session's statusline writes only what that session saw last. Reading
+# rate_limits from the currently viewed session therefore shows stale/pre-reset
+# values whenever a *different* session was more recently active;
+# shared.account_rate_limits() picks the newest numbers. CAVEAT: snapshots
 # carry no account identifier, so with multiple accounts running concurrently this
 # may surface another account's limits; single-account (the common case) is exact.
 _rl_fresh_cache = {"t": -1.0, "rl": None, "mt": None}  # main-thread only; mirrors cached_list_sessions
@@ -973,11 +950,11 @@ _rl_fresh_cache = {"t": -1.0, "rl": None, "mt": None}  # main-thread only; mirro
 # from blinking back to None when CC temporarily emits a snapshot without
 # rate_limits (e.g. idle session, partial write).  Limits are account-wide so
 # any session's last-known value is the right one to show.  (F-03 / RL-002)
-_rl_last_good = {"rl": None, "mt": None}  # mt: wall-clock mtime of its snapshot
+_rl_last_good = {"rl": None, "mt": None}  # mt: wall-clock time of its numbers
 
 
 def cached_freshest_rate_limits(fallback, ttl=0.5):
-    """Return rate_limits from the most recently written session snapshot.
+    """Return the account's newest rate_limits (shared.account_rate_limits).
 
     Non-blocking main-thread scan with a TTL (the render loop runs at ~20Hz; a
     per-frame DATA_DIR scan would be wasteful). Falls back to the caller's own
@@ -990,32 +967,7 @@ def cached_freshest_rate_limits(fallback, ttl=0.5):
         rl = _rl_fresh_cache["rl"]
         # Return cached value; fall through to last-good or fallback if None.
         return rl if rl is not None else (_rl_last_good["rl"] or fallback)
-    best_mt = -1.0
-    best_rl = None
-    if DATA_DIR.exists() and is_safe_dir(DATA_DIR):
-        for f in DATA_DIR.glob("*.json"):
-            sid = f.stem
-            if sid in RESERVED_SIDS or not _SID_RE.match(sid):
-                continue
-            try:
-                mt = f.stat().st_mtime
-                if mt <= best_mt:
-                    continue  # cannot beat the current best — skip the read
-                raw = safe_read(f, MAX_FILE_SIZE)
-                if raw is None:
-                    continue
-                d = json_object(raw)
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-                continue
-            if not isinstance(d, dict):
-                continue
-            sv = d.get("_schema_version")
-            if isinstance(sv, int) and sv > SCHEMA_VERSION:
-                continue  # newer-build snapshot — same gate as load_state
-            rl = as_dict(d.get("rate_limits"))
-            if rl:
-                best_mt = mt
-                best_rl = rl
+    best_rl, best_mt = account_rate_limits(DATA_DIR)
     # Persist any newly-found value so future scans that return None (e.g. a
     # snapshot written without rate_limits) can still serve a non-stale value.
     if best_rl is not None:
@@ -1031,20 +983,27 @@ def cached_freshest_rate_limits(fallback, ttl=0.5):
 
 
 def cached_rate_limits_mtime():
-    """Wall-clock mtime of the snapshot behind the last
+    """Wall-clock times (one per window) of the numbers behind the last
     cached_freshest_rate_limits() value, or None when unknown."""
-    mt = _rl_fresh_cache.get("mt")
-    return mt if isinstance(mt, (int, float)) and not isinstance(mt, bool) and mt > 0 else None
+    return _rl_fresh_cache.get("mt")
 
 
-def _desktop_limits(limits, mtime, now=None):
-    """(limits, their epoch) for a desktop app session: the newer of the freshest
-    statusline snapshot and the account limits in Claude Code's usage cache."""
+def _desktop_limits(limits, times, now=None):
+    """(limits, their times) for a desktop app session: per window the newer of
+    the statusline snapshots and the account limits in Claude Code's usage
+    cache. A window the cache lacks stays while it is not much older."""
     acct = read_account_limits(now=now)
-    if (acct is None or not acct["rate_limits"] or acct["age_s"] > FABLE_MAX_AGE
-            or (limits and (mtime or 0) >= acct["fetched_at"])):
-        return limits, mtime
-    return acct["rate_limits"], acct["fetched_at"]
+    if acct is None or not acct["rate_limits"] or acct["age_s"] > FABLE_MAX_AGE:
+        return limits, times
+    fetched, cached = acct["fetched_at"], acct["rate_limits"]
+    merged, merged_times = {}, {}
+    for key in {**as_dict(limits), **cached}:
+        at = window_time(times, key) or 0
+        if key in cached and (not as_dict(limits).get(key) or at < fetched):
+            merged[key], merged_times[key] = cached[key], fetched
+        elif key in cached or fetched - at <= STALE_DIM_SEC:
+            merged[key], merged_times[key] = limits[key], at or None
+    return merged, merged_times
 
 
 def _refresh_desktop_limits():
@@ -1122,39 +1081,26 @@ def spin_rls():
     return _SPIN_RLS[_spin_rls_idx % len(_SPIN_RLS)]
 
 
-def _fit_buf_height(buf, rows, *, clip_tail=False):
-    """Fit buffer to terminal height.
-
-    Dashboard (clip_tail=False) protects the last 2 lines (footer separator + keys).
-    Legend/picker/stats (clip_tail=True) preserves the header and clips from the bottom.
-    """
+def _fit_buf_height(buf, rows, ranks=None):
+    """Fit the dashboard to the terminal height; the last 2 lines (footer
+    separator + keys) always stay. When it is too tall, whole lines go: those
+    with the lowest rank first, lower ones on the screen before upper ones.
+    `ranks` maps a line index to its rank; blank lines have 0, others 50.
+    Returns how many lines went that say something (rank above 1)."""
     try:
-        rows = int(rows)
+        rows = max(1, int(rows))
     except (TypeError, ValueError):
         rows = 24
-    rows = max(1, rows)
-    target = max(1, rows)
-    tail = []
-    if not clip_tail:
-        n = min(2, max(0, target - 1))
-        if n and len(buf) >= n:
-            tail = buf[-n:]
-            del buf[-n:]
-    sub_target = target - len(tail)
-    while len(buf) > sub_target:
-        shrunk = False
-        for i in range(len(buf) - 1, -1, -1):
-            if buf[i] == "":
-                buf.pop(i)
-                shrunk = True
-                break
-        if not shrunk:
-            break
-    if len(buf) > sub_target:
-        buf[:] = buf[:sub_target]
-    while len(buf) < sub_target:
-        buf.append("")
-    buf.extend(tail)
+    n_tail = min(2, rows - 1, len(buf))
+    body = buf[:len(buf) - n_tail]
+    tail = buf[len(buf) - n_tail:]
+    rank = [(ranks or {}).get(i, 50 if line else 0) for i, line in enumerate(body)]
+    room = rows - n_tail
+    order = sorted(range(len(body)), key=lambda i: (rank[i], -i))
+    gone = set(order[:max(0, len(body) - room)])
+    body = [line for i, line in enumerate(body) if i not in gone]
+    buf[:] = body + [""] * (room - len(body)) + tail
+    return sum(1 for i in gone if rank[i] > 1)
 
 
 _modal_scroll = 0  # vertical scroll offset for the active modal (clamped in _window_buf)
@@ -1164,6 +1110,21 @@ _MODAL_HEADER_LINES = 3  # sep + title bar + sep — every modal opens with thes
 def _hk(key):
     """Hotkey chip: dim brackets around a Frost key."""
     return f"{C_DIM}[{R}{C_LABEL}{key}{R}{C_DIM}]{R}"
+
+
+def _close_hint(gap="   "):
+    """Footer of a modal: `q` is the one key that quits instead of closing it."""
+    return f"{C_MUT}press any key to close{gap}{R}{_hk('q')}{C_MUT} quit{R}"
+
+
+def _heading(title, w):
+    """Title bar between two separators: the head of a modal or a section."""
+    return [sep(w), _bar(title, w), sep(w)]
+
+
+def _bar(title, w):
+    """Title bar over the whole width."""
+    return f"{BG_BAR}{C_WHT}{B}{title}{R}{BG_BAR}{' ' * max(0, w - _vis_width(title))}{R}"
 
 
 def _scroll_indicator(off, vis, total):
@@ -1177,7 +1138,7 @@ def _scroll_indicator(off, vis, total):
             f"   ↑↓/jk · PgUp/Dn · Home/End{R}")
 
 
-def _window_buf(buf, rows, header_n=_MODAL_HEADER_LINES):
+def _window_buf(buf, rows, header_n=_MODAL_HEADER_LINES, cols=None):
     """Fit a modal buffer to terminal height WITH vertical scrolling.
 
     Replaces clip-from-bottom on modals: keeps the first ``header_n`` lines
@@ -1185,9 +1146,12 @@ def _window_buf(buf, rows, header_n=_MODAL_HEADER_LINES):
     scrolls only the body at the module-level ``_modal_scroll`` offset (clamped
     here so the key handler can blindly inc/dec it), and appends a proportional
     scroll-bar indicator. Buffers that already fit are returned unchanged.
+    With ``cols``, a line wider than the terminal is wrapped first.
     Modifies ``buf`` in place and returns it.
     """
     global _modal_scroll
+    if cols:
+        buf[:] = [part for line in buf for part in _wrap_ansi(line, cols)]
     try:
         rows = int(rows)
     except (TypeError, ValueError):
@@ -1259,6 +1223,11 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
 
     SW = cols
     buf = []
+    ranks = {}  # line index -> rank for _fit_buf_height
+
+    def rank(value, lines=1):
+        """Set the rank of the last `lines` lines."""
+        ranks.update((len(buf) - 1 - i, value) for i in range(lines))
 
     # -- Extract data (sanitize to prevent terminal escape injection) --
     # Wrong optional object types behave like missing fields.
@@ -1300,9 +1269,11 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
 
     buf.append(sep(SW))
     title = f"CC AIO MON {VERSION}"
-    buf.append(f"{BG_BAR}{C_WHT}{B}{title}{R}{BG_BAR}{' ' * max(0, SW - len(title))}{R}")
+    buf.append(_bar(title, SW))
     effort, perm = _session_settings(data)
+    rank(90)
     buf.append(_settings_line(model_str, effort, perm, SW, c, _settings_flags(data)))
+    rank(80)
 
     # ── Session status line (always visible) ────────────────
     # Desktop app sessions are read from the transcript: tag them so every
@@ -1331,6 +1302,7 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     label = _ellipsize(session_label, room - len(tag))
     src_tag = f"{C_MUT}{tag}{R}" if tag else ""
     buf.append(f"{prefix}{label_color}{label}{R}{src_tag}")
+    rank(95)
 
     buf.append(sep(SW))
 
@@ -1343,6 +1315,7 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
         wc = f"{C_YEL}{B}" if _rls_blink() else C_MUT
         warn_parts = [f"{wc}{w}{R}" for w in _warns]
         buf.append(f"{'   '.join(warn_parts)}")
+        rank(85)
         buf.append(sep(SW))
 
     inp = _num(usage.get("input_tokens", 0))
@@ -1362,6 +1335,8 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
                    + (f" {c(C_MUT)}est.{R}" if is_desktop else ""))
     else:
         buf.append(f"{c(C_LABEL)}{B}APR{R} {mkbar(0, C_DIM)}")
+    rank(3)
+    ranks[len(buf) - 2] = 20 if dur > 0 or is_desktop else 1
     buf.append(sep(SW))
 
     # ── CHR — Cache Hit Rate ──
@@ -1375,6 +1350,7 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
         buf.append(f"{c(C_LABEL)}{B}CHR{R} {mkbar(chr_pct, c(level_color(100 - chr_pct)))}")
         buf.append(f"    {c(C_MUT)}CRD:{R} {c(C_WHT)}{f_tok(cr)}{R} {c(C_MUT)}CWR:{R} {c(C_WHT)}{f_tok(cwt)}{R}"
                    f"{_cache_miss_tag(data.get('prompt_cache'), c)}")
+        rank(5)
     else:
         buf.append(f"{c(C_LABEL)}{B}CHR{R} {mkbar(0, C_DIM)}")
     buf.append(sep(SW))
@@ -1391,71 +1367,71 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
         )
     else:
         buf.append(f"    {c(C_WHT)}{f_tok(ctx_used)}{R}{warn}")
+    rank(60, 2)
     buf.append(sep(SW))
 
-    # ── 5HL / FBL / 7DL ──
+    # ── 5HL / FBL / 7DL / SPL ──
     # `fable` is shared.read_fable_weekly() output (None when the account has
     # no Fable pool); fable_display_state() hides a too-old or expired cache.
     fable_state = fable_display_state(fable)
-    if rl is not None or fable_state != "hidden":
-        # Limits come from the freshest snapshot of any CLI session; past
-        # STALE_DIM_SEC they render dim with their age (the statusline rule for
-        # 5HL), so an old number never passes for a live one.
-        rl_age = time.time() - rate_limits_mtime if rate_limits_mtime else None
-        old_tag = (f"  {C_MUT}(~{_f_age(rl_age)} old){R}"
-                   if rl_age is not None and rl_age > STALE_DIM_SEC else "")
+    # Limits come from the newest numbers of any CLI session; past
+    # STALE_DIM_SEC a window renders dim with its age (as in the statusline),
+    # so an old number never passes for a live one.
+    def old_tag(key):
+        at = window_time(rate_limits_mtime, key)
+        age = time.time() - at if at else 0
+        return f"  {C_MUT}(~{_f_age(age)} old){R}" if age > STALE_DIM_SEC else ""
 
-        def _render_rate_limit(data_obj, label, tag="", dim=False):
-            """SIZE-002: shared renderer for every rate-limit block in
-            _RL_ROWS. Rows differ only in the data source and label;
-            rendering logic (pct, expired tag, color, countdown) is
-            identical. Closure over `buf`, `c`, `mkbar`
-            keeps the helper colocated with its only caller."""
-            if not data_obj:
-                return False
-            pct = round(_num(data_obj.get("used_percentage")), 1)
-            resets = _num(data_obj.get("resets_at"), 0)
-            expired = resets > 0 and resets < time.time()
-            if expired:
-                pct = 0.0
-            lc = C_DIM if dim else c(level_color(pct))
-            # The tag rides on the short RST line: after the full-width bar it
-            # was cut off on a narrow terminal ("(~14h ol").
-            expired_tag = f"  {C_MUT}(expired){R}" if expired else tag
-            buf.append(f"{c(C_LABEL)}{B}{label}{R} {mkbar(pct, lc)}")
-            rc = c(C_WHT) if resets > 0 else C_DIM
-            buf.append(f"    {c(C_MUT)}RST:{R} {rc}{f_cd(resets if resets > 0 else None)}{R}"
-                       f"{expired_tag}")
-            return True
+    def _render_rate_limit(data_obj, label, tag="", dim=False):
+        """SIZE-002: shared renderer for every rate-limit block in
+        _RL_ROWS. Rows differ only in the data source and label;
+        rendering logic (pct, expired tag, color, countdown) is
+        identical. Closure over `buf`, `c`, `mkbar`
+        keeps the helper colocated with its only caller."""
+        if not data_obj:
+            return False
+        pct = round(_num(data_obj.get("used_percentage")), 1)
+        resets = _num(data_obj.get("resets_at"), 0)
+        expired = resets > 0 and resets < time.time()
+        if expired:
+            pct = 0.0
+        lc = C_DIM if dim else c(level_color(pct))
+        # The tag rides on the short RST line: after the full-width bar it
+        # was cut off on a narrow terminal ("(~14h ol").
+        expired_tag = f"  {C_MUT}(expired){R}" if expired else tag
+        buf.append(f"{c(C_LABEL)}{B}{label}{R} {mkbar(pct, lc)}")
+        rank(70)
+        rc = c(C_WHT) if resets > 0 else C_DIM
+        buf.append(f"    {c(C_MUT)}RST:{R} {rc}{f_cd(resets if resets > 0 else None)}{R}"
+                   f"{_spend_tag(data_obj, c)}{expired_tag}")
+        rank(30)
+        return True
 
-        src = dict(rl) if isinstance(rl, dict) else {}
-        fable_tag = ""
-        if fable_state == "hidden":
-            src.pop("fable", None)
-        else:
-            src["fable"] = fable
-            if fable_state == "stale":
-                fable_tag = f"  {C_MUT}(stale {int(_num(fable.get('age_s'))) // 60}m){R}"
-        shown = [
-            _render_rate_limit(as_dict(src.get(key)), label,
-                               fable_tag if key == "fable" else old_tag,
-                               dim=bool(old_tag) and key != "fable")
-            for key, label, _legend in _RL_ROWS
-        ]
-        if not any(shown) and is_desktop:
-            # Neither a CLI session (cached_freshest_rate_limits) nor Claude
-            # Code's usage cache (_desktop_limits) has them.
-            buf.append(f"{C_MUT}Rate limits: n/a (desktop app){R}")
-        elif not any(shown):
-            buf.append(f"{C_MUT}Rate limits: no data{R}")
+    src = dict(rl)
+    fable_tag = ""
+    if fable_state == "hidden":
+        src.pop("fable", None)
     else:
-        buf.append(f"{C_MUT}Rate limits: subscription data unavailable{R}")
+        src["fable"] = fable
+        if fable_state == "stale":
+            fable_tag = f"  {C_MUT}(stale {int(_num(fable.get('age_s'))) // 60}m){R}"
+    shown = [
+        _render_rate_limit(as_dict(src.get(key)), label,
+                           fable_tag if key == "fable" else old_tag(key),
+                           dim=key != "fable" and bool(old_tag(key)))
+        for key, label, _legend in _RL_ROWS
+    ]
+    if not any(shown):
+        # Desktop: neither a CLI session (cached_freshest_rate_limits) nor
+        # Claude Code's usage cache (_desktop_limits) has them.
+        buf.append(f"{C_MUT}Rate limits: {'n/a (desktop app)' if is_desktop else 'no data'}{R}")
 
     buf.append(sep(SW))
 
     # ── Stats (BRN/CTR/CST/TDY/WEK/NOW/UPD/LNS) ─────────────
-    brn_val = f"{cpm:.4f} $/min" if cpm and cpm > 0.0001 else "collecting..."
-    ctr_val = f"{xpm:.2f} %/min" if xpm and xpm > 0.001 else "--"
+    # None = not enough readings yet; 0 is a rate.
+    brn_val = "collecting..." if cpm is None else f"{cpm:.4f} $/min"
+    ctr_val = "--" if xpm is None else f"{max(0.0, xpm):.2f} %/min"
     now = datetime.now().strftime("%H:%M:%S")
     if upd_mt is not None:
         age = int(time.time() - upd_mt)
@@ -1467,11 +1443,14 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
     brn_c = c(brn_color(cpm) if cpm and cpm > 0.0001 else C_MUT)
     buf.append(f"{c(C_LABEL)}{B}BRN{R} {mkbar(brn_pct, brn_c)}")
     buf.append(f"    {c(C_MUT)}RTE:{R} {brn_c}{brn_val}{R}")
+    rank(55, 2)
     # ── CTR — context rate bar (scales to CTR_MAX %/min) ───
     ctr_pct = min(100, xpm / CTR_MAX * 100) if xpm and xpm > 0 else 0
     ctr_c = c(level_color(ctr_pct) if xpm and xpm > 0.001 else C_MUT)
     buf.append(f"{c(C_LABEL)}{B}CTR{R} {mkbar(ctr_pct, ctr_c)}")
     buf.append(f"    {c(C_MUT)}RTE:{R} {ctr_c}{ctr_val}{R}")
+    rank(4)
+    ranks[len(buf) - 2] = 22
     # ── CST — session cost bar (scales to CST_MAX $) ───────
     cst_pct = min(100, usd / CST_MAX * 100) if usd > 0 else 0
     buf.append(f"{c(C_LABEL)}{B}CST{R} {mkbar(cst_pct, c(C_MONEY))}")
@@ -1482,17 +1461,21 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
         est_tag = f" {c(C_YEL)}est., {_agent_runs(sess_cost['agents_missing'])} missing{R}"
     if sess_cost.get("unpriced"):
         est_tag = f" {c(C_YEL)}est., model price unknown{R}"
+    rank(35)
     buf.append(f"    {c(C_MUT)}CST:{R} {c(C_MONEY)}{reported_cost}{R}{est_tag}")
+    rank(100)
     # ── Cross-session cost (TDY / WEK) ─────────────────────
     tdy, wek = cached_cross_session_costs()
-    tdy_s = f_cost(tdy) if tdy > 0 else "--"
-    wek_s = f_cost(wek) if wek > 0 else "--"
+    tdy_s, wek_s = ("n/a" if v is None else f_cost(v) if v > 0 else "--" for v in (tdy, wek))
     buf.append(f"    {c(C_MUT)}TDY:{R} {c(C_MONEY)}{tdy_s}{R} {c(C_MUT)}WEK:{R} {c(C_MONEY)}{wek_s}{R}"
-               + (f" {c(C_MUT)}est.{R}" if wek > 0 and _cost_cache["est"] else ""))
+               + (f" {c(C_MUT)}est.{R}" if wek and _cost_cache["est"] else ""))
+    rank(65)
     buf.append(sep(SW))
     buf.append(f"{c(C_MUT)}NOW:{R} {c(C_WHT)}{now}{R} {c(C_MUT)}UPD:{R} {c(C_WHT)}{age_s}{R}")
+    rank(25)
     if added or removed:
         buf.append(f"{c(C_MUT)}LNS:{R} {c(C_GRN)}+{added:,}{R} {c(C_RED)}-{removed:,}{R}")
+        rank(2)
 
     # ── RLS (release check) ──
     # NOTE: _rls_maybe_check() is invoked from the main event loop, NOT here.
@@ -1508,18 +1491,38 @@ def render_frame(data, hist, cols, rows, show_legend=False, show_menu=False, sho
             buf.append(f"{c(C_LABEL)}{B}RLS{R} {c(C_YEL)}{B}{spin_rls()} v{rv} available{R}")
         else:
             buf.append(f"{c(C_LABEL)}{B}RLS{R} {C_MUT}{spin_rls()} v{rv} available{R}")
+        rank(40)
     elif rls_s == "ok":
         buf.append(f"{c(C_LABEL)}{B}RLS{R} {c(C_GRN)}{spin_rls()} Up to date{R}")
+        rank(2)
+    elif rls_s is None and _rls_check_off():
+        buf.append(f"{c(C_LABEL)}{B}RLS{R} {C_MUT}check off{R}")
+        rank(2)
     elif rls_s is None:
         buf.append(f"{c(C_LABEL)}{B}RLS{R} {C_MUT}{spin_rls()} Checking...{R}")
+        rank(2)
     # error/no_git/timeout — silent, render nothing
 
     # ── Footer ──
     buf.append(sep(SW))
     buf.append(f"{C_DIM}[{R}{C_LABEL}m{R}{C_DIM}]{C_MUT} menu   [{R}{C_WHT}l{R}{C_DIM}]{C_MUT} legend   [{R}{C_WHT}q{R}{C_DIM}]{C_MUT} quit{R}")
 
-    _fit_buf_height(buf, rows, clip_tail=False)
+    ranks.update((i, 1) for i, line in enumerate(buf) if line == sep(SW))
+    hidden = _fit_buf_height(buf, rows, ranks)
+    if hidden:
+        full = f"   {hidden} rows hidden, enlarge the window"
+        buf[-1] += f"{C_YEL}{full if 33 + len(full) <= SW else f'  +{hidden}'}{R}"
     return buf
+
+
+def _spend_tag(limit, c):
+    """`  12.40 $ of 50.00 $ daily` of a spend limit; '' for the other limits."""
+    used, cap = (nonnegative_number(limit.get(k)) for k in ("used_usd", "limit_usd"))
+    if used is None and cap is None:
+        return ""
+    period = limit.get("period")
+    period = f" {_sanitize(period)[:8]}" if isinstance(period, str) else ""
+    return f"  {c(C_MONEY)}{f_cost_value(used)}{R} {c(C_MUT)}of{R} {c(C_MONEY)}{f_cost_value(cap)}{R}{c(C_MUT)}{period}{R}"
 
 
 # ---------------------------------------------------------------------------
@@ -1530,9 +1533,7 @@ def render_legend(cols, rows):
     buf = []
 
     def section(title):
-        buf.append(sep(SW))
-        buf.append(f"{BG_BAR}{C_WHT}{B}{title}{R}{BG_BAR}{' ' * max(0, SW - len(title))}{R}")
-        buf.append(sep(SW))
+        buf.extend(_heading(title, SW))
 
     def key(k, desc, gap="   "):
         buf.append(f"{_hk(k)}{gap}{C_TXT}{desc}{R}")
@@ -1545,7 +1546,7 @@ def render_legend(cols, rows):
 
     section("LEGEND")
     # ── Hotkeys (most-used — kept at the top) ──
-    buf.append(f"{BG_BAR}{C_WHT}{B}HOTKEYS{R}{BG_BAR}{' ' * max(0, SW - 7)}{R}")
+    buf.append(_bar("HOTKEYS", SW))
     buf.append(sep(SW))
     key("q", "Quit")
     key("m", "Menu")
@@ -1558,7 +1559,7 @@ def render_legend(cols, rows):
     buf.append(f"{_hk('u')}   {C_TXT}Update Manager{R} {C_MUT}a=apply{R}")
     key("l", "Legend")
     key("1-3", "Token Stats Period", gap=" ")
-    buf.append(f"{_hk('f')}   {C_TXT}Agents: {R}{C_GRN}●{R}{C_TXT} active {R}{C_DIM}○{R}{C_TXT} idle, toggle filter{R}")
+    buf.append(f"{_hk('f')}   {C_TXT}Agents filter: {R}{C_GRN}●{R}{C_TXT} working {R}{C_DIM}○{R}{C_TXT} finished{R}")
     buf.extend(_pack_items(
         [f"{_hk('↑↓ jk')} {C_TXT}Scroll modal / move picker{R}",
          f"{C_MUT}PgUp/Dn Home/End{R}"],
@@ -1571,7 +1572,7 @@ def render_legend(cols, rows):
          f"{C_ORN}●{R} {C_TXT}elevated{R}", f"{C_RED}●{R} {C_TXT}critical{R}",
          f"{C_MONEY}●{R} {C_TXT}money{R}", f"{C_INFO}●{R} {C_TXT}no threshold{R}"],
         SW, gap="   "))
-    sub(f"CTX 5HL FBL 7DL CTR: yellow from {WARN_PCT:g} %, red from {CRIT_PCT:g} %")
+    sub(f"CTX 5HL FBL 7DL SPL CTR: yellow from {WARN_PCT:g} %, red from {CRIT_PCT:g} %")
     sub(f"CHR: yellow at {100 - WARN_PCT:g} % or less, red at {100 - CRIT_PCT:g} % or less")
     sub(f"BRN: yellow above {WARN_BRN:g} $/min")
     # ── Dashboard metrics ──
@@ -1590,12 +1591,12 @@ def render_legend(cols, rows):
     sub("INP  Input Tokens - OUT  Output Tokens")
     for _key, label, legend in _RL_ROWS:
         code((label, legend))
-    sub("RST  Reset Countdown")
+    sub("RST  Reset Countdown - dim with (~age old): no newer numbers for 30 min")
     buf.append(f"{C_LABEL}BRN{R} {C_TXT}Burn Rate{R} {C_MUT}0-{BRN_MAX} $/min{R}")
     buf.append(f"{C_LABEL}CTR{R} {C_TXT}Context Rate{R} {C_MUT}0-{CTR_MAX} %/min{R}")
     sub("RTE  Rate Value")
     buf.append(f"{C_LABEL}CST{R} {C_TXT}Session Cost{R} {C_MUT}0-{CST_MAX:.0f} ${R}")
-    sub("TDY  Today Cost - WEK  7-Day Cost")
+    sub("TDY  Today Cost - WEK  7-Day Cost (all sessions, desktop app estimated)")
     sub("NOW  Current Time - UPD  Last Update")
     buf.append(f"{C_MUT} LNS  Lines Changed{R} {C_GRN}+{R}{C_TXT}added{R} {C_RED}-{R}{C_TXT}removed{R}")
     code(("RLS", "Release Status"))
@@ -1605,7 +1606,7 @@ def render_legend(cols, rows):
                f"{C_TXT} (narrow: {R}{C_MUT}est.{R}{C_TXT}){R}")
     code(("CST", "Estimated from token prices"), ("CTX", "From the last request"))
     sub("APR and LNS: n/a, not in the transcript")
-    sub("5HL / 7DL: from the latest CLI session; dim with their age past 30 min")
+    sub("5HL / 7DL: the newer of a CLI session and Claude Code's usage cache")
     sub("desk  Desktop app; other tags name the Claude Code entrypoint")
     # ── Token Stats ──
     section("TOKEN STATS")
@@ -1622,17 +1623,17 @@ def render_legend(cols, rows):
     sub("SESSION BREAKDOWN — whole session incl. subagents, from transcripts")
     sub("SUM  Sum of estimates (delta warn if >15% off CST)")
     sub("CIN  Total Input - COUT  Total Output - CPM  Cost/Min")
-    sub("WSR  Web Search Reqs - WFR  Web Fetch Reqs")
+    sub("WSR  Web Searches - WFR  Web Fetches (search fees are not in SUM)")
     sub("TIE  Cache 1h-TTL - T5M  Cache 5m-TTL")
     code(("ERL", "Early 1/3"), ("MID", "Mid 1/3"), ("LAT", "Late 1/3"))
     # ── Update ──
     section("UPDATE")
-    code(("CUR", "Local Version"), ("REM", "Remote Version"))
+    code(("CUR", "Local Version"), ("REM", "Remote Version and commit"))
     buf.append(sep(SW))
-    buf.append(f"{C_MUT}press any key to close{R}")
+    buf.append(_close_hint())
 
     buf[:] = [part for ln in buf for part in _wrap_ansi(ln, SW)]
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -1740,6 +1741,29 @@ def _cost_thirds(hist):
     return result
 
 
+_cost_points_cache = {"key": None, "points": []}
+
+
+def _cost_points(data, hist):
+    """All cost readings of the session, not just the rate window `hist`: the
+    desktop parser keeps them in the snapshot, a CLI session has them in its
+    history file, read again only after it changes."""
+    if data.get("_source") == "desktop":
+        return data.get("_cost_points") or hist
+    sid = str(data.get("session_id") or "default")
+    if not _SID_RE.match(sid):
+        return hist
+    try:
+        st = (DATA_DIR / f"{sid}.jsonl").stat()
+    except OSError:
+        return hist
+    key = (sid, st.st_mtime_ns, st.st_size)
+    if _cost_points_cache["key"] != key:
+        points = [{"t": e.get("t"), "cost": e.get("cost")} for e in load_history(sid, HISTORY_AGGREGATE_MAX)]
+        _cost_points_cache.update(key=key, points=points)
+    return _cost_points_cache["points"] or hist
+
+
 def _agent_runs(n):
     return f"{n} agent run{'' if n == 1 else 's'}"
 
@@ -1748,10 +1772,7 @@ def render_cost_breakdown(data, hist, cols, rows):
     """Render session cost breakdown modal."""
     SW = cols
     buf = []
-    buf.append(sep(SW))
-    cb_pad = max(0, SW - 14)
-    buf.append(f"{BG_BAR}{C_WHT}{B}COST BREAKDOWN{R}{BG_BAR}{' ' * cb_pad}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading("COST BREAKDOWN", SW))
 
     cost_d = as_dict(data.get("cost"))
     reported_usd = nonnegative_number(cost_d.get("total_cost_usd"))
@@ -1780,7 +1801,17 @@ def render_cost_breakdown(data, hist, cols, rows):
     if reported_usd is None:
         buf.append(f"{C_MUT}Claude Code has not supplied a valid session cost.{R}")
 
-    # Cost estimates per token type
+    # Cost estimates per token type. The statusline names the cache TTL of the
+    # last request (prompt_cache.ttl), a desktop snapshot its 1-hour tokens.
+    written = nonnegative_number(usage.get("cache_creation_input_tokens")) or 0
+    written_1h = _num(as_dict(usage.get("cache_creation")).get("ephemeral_1h_input_tokens"))
+    if as_dict(data.get("prompt_cache")).get("ttl") == "1h":
+        written_1h = written
+    est = transcripts._usage_cost(
+        model_id, "fast" if fast is True else None,
+        nonnegative_number(usage.get("input_tokens")) or 0,
+        nonnegative_number(usage.get("output_tokens")) or 0,
+        cr, written, written_1h, usage.get("inference_geo") == "us")
     cr_cost = cr * pricing["cache_read"] / 1_000_000
 
     # What would cache reads cost at full input price?
@@ -1798,18 +1829,17 @@ def render_cost_breakdown(data, hist, cols, rows):
         tc_title = "LAST REQUEST (est.)"
     if model_id and _entry is None:
         tc_title = "LAST REQUEST (est., model price unknown)"
-    tc_pad = max(0, SW - len(tc_title))
-    buf.append(f"{BG_BAR}{C_WHT}{B}{tc_title}{R}{BG_BAR}{' ' * tc_pad}{R}")
+    buf.append(_bar(tc_title, SW))
     buf.append(sep(SW))
-    for label, key, price in (
-        ("INP", "input_tokens", pricing["input"]),
-        ("OUT", "output_tokens", pricing["output"]),
-        ("CRD", "cache_read_input_tokens", pricing["cache_read"]),
-        ("CWR", "cache_creation_input_tokens", pricing["cache_write"]),
+    for label, key, part in (
+        ("INP", "input_tokens", "input"),
+        ("OUT", "output_tokens", "output"),
+        ("CRD", "cache_read_input_tokens", "cache_read"),
+        ("CWR", "cache_creation_input_tokens", "cache_write"),
     ):
         count = nonnegative_number(usage.get(key))
         tokens = "n/a" if count is None else (f_tok(count) if count else "0")
-        amount = count * price / 1_000_000 if count is not None else None
+        amount = est[part] if count is not None else None
         buf.append(f"{C_LABEL}{label}{R} {C_WHT}{tokens}{R} {C_MONEY}~{f_cost_value(amount)}{R}")
     if not usage:
         buf.append(f"{C_MUT}Last-request usage is unavailable from Claude Code.{R}")
@@ -1821,11 +1851,8 @@ def render_cost_breakdown(data, hist, cols, rows):
     # Session-wide breakdown (aggregates transcript)
     sess = transcripts._aggregate_session_cost(data)
     if sess:
-        buf.append(sep(SW))
         sb_title = "SESSION BREAKDOWN (est.)"
-        sb_pad = max(0, SW - len(sb_title))
-        buf.append(f"{BG_BAR}{C_WHT}{B}{sb_title}{R}{BG_BAR}{' ' * sb_pad}{R}")
-        buf.append(sep(SW))
+        buf.extend(_heading(sb_title, SW))
         for label, key in (("INP", "input"), ("OUT", "output"),
                            ("CRD", "cache_read"), ("CWR", "cache_write")):
             tokens = f_tok(sess[key]) if sess[key] else "0"
@@ -1861,11 +1888,8 @@ def render_cost_breakdown(data, hist, cols, rows):
         buf.append(f"{C_MUT}Session estimate unavailable: no usable transcript data.{R}")
         buf.append(f"{C_MUT}Check transcript access and the {TRANSCRIPT_MAX_BYTES // (1024 * 1024)} MiB file limit.{R}")
 
-    buf.append(sep(SW))
     st_title = "CONTEXT WINDOW"
-    st_pad = max(0, SW - len(st_title))
-    buf.append(f"{BG_BAR}{C_WHT}{B}{st_title}{R}{BG_BAR}{' ' * st_pad}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading(st_title, SW))
     # total_input_tokens/total_output_tokens are the CURRENT context window
     # (Claude Code v2.1.132+), not cumulative session totals — label accordingly.
     buf.append(f"{C_MUT}CIN:{R} {C_WHT}{f_tok(total_in)}{R} {C_MUT}COUT:{R} {C_WHT}{f_tok(total_out)}{R}")
@@ -1873,7 +1897,7 @@ def render_cost_breakdown(data, hist, cols, rows):
         cpm_val = usd / (dur / 60000)
         buf.append(f"{C_MUT}CPM:{R} {brn_color(cpm_val)}{cpm_val:.4f} $/min{R}")
 
-    # Server-side tool calls + cache TTL split (only if non-zero)
+    # Web tool calls + cache TTL split (only if non-zero)
     if sess:
         wsr_v = int(sess.get("web_search_requests", 0))
         wfr_v = int(sess.get("web_fetch_requests", 0))
@@ -1891,13 +1915,16 @@ def render_cost_breakdown(data, hist, cols, rows):
             )
 
     # Burn rate over time — 3 equal time slices, bar scaled to BRN_MAX
-    thirds = _cost_thirds(hist)
+    points = _cost_points(data, hist)
+    thirds = _cost_thirds(points)
     if thirds:
         br_title = f"BURN RATE OVER TIME (0-{BRN_MAX} $/min)"
         br_pad = max(0, SW - len(br_title))
-        buf.append(sep(SW))
-        buf.append(f"{BG_BAR}{C_WHT}{B}{br_title}{R}{BG_BAR}{' ' * br_pad}{R}")
-        buf.append(sep(SW))
+        buf.extend(_heading(br_title, SW))
+        # The history file is trimmed, so say which part of the session it covers.
+        times = [t for t in (_num(p.get("t")) for p in points) if t > 0]
+        since, until = (datetime.fromtimestamp(f(times)).strftime("%d.%m. %H:%M") for f in (min, max))
+        buf.append(f"{C_MUT}{since} - {until}{R}")
         _COT_LABELS = {"early": "ERL", "mid": "MID", "late": "LAT"}
         for label, cost, rate in thirds:
             pct = min(100.0, rate / BRN_MAX * 100) if BRN_MAX > 0 else 0
@@ -1906,9 +1933,9 @@ def render_cost_breakdown(data, hist, cols, rows):
             buf.append(f"    {C_MUT}RTE:{R} {brn_color(rate)}{rate:.4f} $/min{R} {C_MUT}CST:{R} {C_MONEY}{f_cost(cost)}{R}")
 
     buf.append(sep(SW))
-    buf.append(f"{C_MUT}press any key to close{R}")
+    buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -1977,11 +2004,8 @@ def render_pulse_modal(cols, rows):
     SW = cols
     buf = []
 
-    buf.append(sep(SW))
     title = "ANTHROPIC PULSE"
-    t_pad = max(0, SW - len(title))
-    buf.append(f"{BG_BAR}{C_WHT}{B}{title}{R}{BG_BAR}{' ' * t_pad}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading(title, SW))
 
     level = snap.get("level") or "error"
     color = _PULSE_LEVEL_COLOR.get(level, C_DIM)
@@ -2035,7 +2059,7 @@ def render_pulse_modal(cols, rows):
 
     latency = snap.get("latency_ms")
     if latency is None:
-        buf.append(f"{C_MUT}LATENCY   {R} {C_RED}timeout{R}")
+        buf.append(f"{C_MUT}LATENCY   {R} {C_RED}failed{R}")
     else:
         if latency < 300:
             lc = C_GRN
@@ -2066,11 +2090,8 @@ def render_pulse_modal(cols, rows):
 
     # Active incidents (first 3)
     if incidents:
-        buf.append(sep(SW))
         ih = "ACTIVE INCIDENTS"
-        ih_pad = max(0, SW - len(ih))
-        buf.append(f"{BG_BAR}{C_WHT}{B}{ih}{R}{BG_BAR}{' ' * ih_pad}{R}")
-        buf.append(sep(SW))
+        buf.extend(_heading(ih, SW))
         # Scored incidents first; the others are dimmed and name their service.
         ordered = scored + [inc for inc in incidents if not inc.get("relevant", True)]
         for inc in ordered[:3]:
@@ -2095,10 +2116,8 @@ def render_pulse_modal(cols, rows):
     # its components under_maintenance)
     maintenances = snap.get("maintenances") or []
     if maintenances:
-        buf.append(sep(SW))
         mh = "SCHEDULED MAINTENANCE"
-        buf.append(f"{BG_BAR}{C_WHT}{B}{mh}{R}{BG_BAR}{' ' * max(0, SW - len(mh))}{R}")
-        buf.append(sep(SW))
+        buf.extend(_heading(mh, SW))
         for m in maintenances[:3]:
             relevant = m.get("relevant", True)
             when = _pulse_window(m.get("scheduled_for"), m.get("scheduled_until"))
@@ -2112,11 +2131,8 @@ def render_pulse_modal(cols, rows):
     # Components
     components = snap.get("components") or []
     if components:
-        buf.append(sep(SW))
         ch = "COMPONENTS"
-        ch_pad = max(0, SW - len(ch))
-        buf.append(f"{BG_BAR}{C_WHT}{B}{ch}{R}{BG_BAR}{' ' * ch_pad}{R}")
-        buf.append(sep(SW))
+        buf.extend(_heading(ch, SW))
         rows_c = []
         for c in components[:10]:
             name = _sanitize(c.get("name") or "?")
@@ -2140,9 +2156,9 @@ def render_pulse_modal(cols, rows):
     if len(footer) > SW:
         footer = "source: status.claude.com + api ping"
     buf.append(f"{C_MUT}{footer[:SW]}{R}")
-    buf.append(f"{C_MUT}press any key to close{R}")
+    buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2152,40 +2168,28 @@ def render_pulse_modal(cols, rows):
 def render_menu(cols, rows):
     SW = cols
     buf = []
-    buf.append(sep(SW))
-    mn_pad = max(0, SW - 6)  # "≡ MENU" = 6 chars
-    buf.append(f"{BG_BAR}{C_WHT}{B}\u2261 MENU{R}{BG_BAR}{' ' * mn_pad}{R}")
-    buf.append(sep(SW))
-    buf.append(f"{C_DIM}[{R}{C_LABEL}q{R}{C_DIM}]{R}   {C_TXT}Quit{R}")
-    buf.append(f"{C_DIM}[{R}{C_LABEL}r{R}{C_DIM}]{R}   {C_TXT}Refresh{R}")
-    buf.append(f"{C_DIM}[{R}{C_LABEL}s{R}{C_DIM}]{R}   {C_TXT}Session Picker{R}")
-    buf.append(sep(SW))
-    vp = max(0, SW - 5)
-    buf.append(f"{BG_BAR}{C_WHT}{B}VIEWS{R}{BG_BAR}{' ' * vp}{R}")
-    buf.append(sep(SW))
-    buf.append(f"{C_DIM}[{R}{C_LABEL}t{R}{C_DIM}]{R}   {C_TXT}Token Stats{R}")
-    buf.append(f"{C_DIM}[{R}{C_LABEL}a{R}{C_DIM}]{R}   {C_TXT}Agents (fan-out){R}")
-    buf.append(f"{C_DIM}[{R}{C_LABEL}c{R}{C_DIM}]{R}   {C_TXT}Cost Breakdown{R}")
-    buf.append(f"{C_DIM}[{R}{C_LABEL}p{R}{C_DIM}]{R}   {C_TXT}Anthropic Pulse{R}")
-    buf.append(f"{C_DIM}[{R}{C_LABEL}l{R}{C_DIM}]{R}   {C_TXT}Legend{R}")
-    buf.append(sep(SW))
-    sp = max(0, SW - 6)
-    buf.append(f"{BG_BAR}{C_WHT}{B}SYSTEM{R}{BG_BAR}{' ' * sp}{R}")
-    buf.append(sep(SW))
-    buf.append(f"{C_DIM}[{R}{C_LABEL}u{R}{C_DIM}]{R}   {C_TXT}Update Manager{R} {C_MUT}a=apply{R}")
-    buf.append(sep(SW))
-    np = max(0, SW - 10)  # "NAVIGATION" = 10 chars
-    buf.append(f"{BG_BAR}{C_WHT}{B}NAVIGATION{R}{BG_BAR}{' ' * np}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading("\u2261 MENU", SW))
+    buf.append(f"{_hk('q')}   {C_TXT}Quit{R}")
+    buf.append(f"{_hk('r')}   {C_TXT}Refresh{R}")
+    buf.append(f"{_hk('s')}   {C_TXT}Session Picker{R}")
+    buf.extend(_heading("VIEWS", SW))
+    buf.append(f"{_hk('t')}   {C_TXT}Token Stats{R}")
+    buf.append(f"{_hk('a')}   {C_TXT}Agents (fan-out){R}")
+    buf.append(f"{_hk('c')}   {C_TXT}Cost Breakdown{R}")
+    buf.append(f"{_hk('p')}   {C_TXT}Anthropic Pulse{R}")
+    buf.append(f"{_hk('l')}   {C_TXT}Legend{R}")
+    buf.extend(_heading("SYSTEM", SW))
+    buf.append(f"{_hk('u')}   {C_TXT}Update Manager{R} {C_MUT}a=apply{R}")
+    buf.extend(_heading("NAVIGATION", SW))
     buf.extend(_pack_items(
-        [f"{C_DIM}[{R}{C_LABEL}↑↓ jk{R}{C_DIM}]{R} {C_TXT}Scroll{R}",
-         f"{C_DIM}[{R}{C_LABEL}PgUp/Dn{R}{C_DIM}]{R} {C_TXT}Page{R}",
-         f"{C_DIM}[{R}{C_LABEL}Home/End{R}{C_DIM}]{R} {C_TXT}Jump{R}"],
+        [f"{_hk('↑↓ jk')} {C_TXT}Scroll{R}",
+         f"{_hk('PgUp/Dn')} {C_TXT}Page{R}",
+         f"{_hk('Home/End')} {C_TXT}Jump{R}"],
         SW))
     buf.append(sep(SW))
-    buf.append(f"{C_MUT}press any key to close{R}")
+    buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2200,22 +2204,22 @@ _update_lock = threading.Lock()
 _checks_lock = threading.Lock()
 # Handle to the in-flight self-update worker (set by _apply_update_action).
 # Read by the main loop's `q` handler to refuse quitting mid git-pull, which
-# would kill the daemon before its post-pull syntax check runs (M-cross-1).
+# would kill the daemon before its syntax check after an update runs (M-cross-1).
 # Written and read only on the main thread; is_alive() is thread-safe.
 _update_thread = None
 # cleanup() joins an in-flight update worker for at most this long so signals
 # (SIGTERM / Ctrl-C) and KeyboardInterrupt — which bypass the `q`-gate — still
-# let the post-pull syntax check finish, while staying bounded so a hung pull
+# let the syntax check after an update finish, while staying bounded so a hung git
 # can never wedge the exit path.
 _UPDATE_JOIN_TIMEOUT = 2.0
 
 
 def _join_update_worker(timeout=_UPDATE_JOIN_TIMEOUT):
     """Block up to ``timeout`` seconds for an in-flight self-update worker to
-    finish its (atomic pull +) post-pull syntax check. The git pull is atomic,
+    finish its fast-forward and syntax check. The fast-forward is atomic,
     but killing the daemon mid-check would skip the integrity verification
     (M-cross-1). Bounded, so any exit path — q, SIGTERM, Ctrl-C — stays prompt
-    even if the pull hangs on the network."""
+    even if git hangs."""
     t = _update_thread
     if t is not None and t.is_alive():
         t.join(timeout=timeout)
@@ -2246,9 +2250,9 @@ def _git_cmd(args, timeout=15):
         return subprocess.CompletedProcess(args, -2, "", "timeout")
 
 
-def _update_checks():
-    """Return list of warning strings for update safety. The git queries are
-    the CLI's (shared.git_*); the rules block the same states as update.py,
+def _update_checks(commit="origin/main"):
+    """Return list of warning strings for updating to `commit`. The git queries
+    are the CLI's (shared.git_*); the rules block the same states as update.py,
     which TestUpdateGuardParity pins."""
     warns = []
     try:
@@ -2264,7 +2268,7 @@ def _update_checks():
     except RuntimeError:
         warns.append("Could not verify working tree")
     try:
-        ahead, behind = git_ahead_behind(_git_cmd)
+        ahead, behind = git_ahead_behind(_git_cmd, commit)
     except RuntimeError:
         warns.append("Could not compare commits")
     except ValueError:
@@ -2274,6 +2278,14 @@ def _update_checks():
             warns.append(f"Diverged: {ahead} ahead, {behind} behind origin/main")
         elif ahead > 0:
             warns.append(f"Local has {ahead} commits ahead of origin/main")
+    # SEC: an older version offered as an update could bring back fixed holes.
+    try:
+        offered = git_remote_version(_git_cmd, commit)
+    except RuntimeError:
+        warns.append("Could not read the remote version")
+    else:
+        if is_downgrade(VERSION, offered):
+            warns.append(f"Remote version {offered} is lower than the installed {VERSION}")
     # SEC: pin self-update to the canonical repo (same guard as update.py CLI).
     remote_problem = verify_origin_remote(_REPO_ROOT)
     if remote_problem:
@@ -2281,61 +2293,61 @@ def _update_checks():
     return warns
 
 
-def _get_new_commits(max_lines=10):
-    """Return list of oneline commit strings from HEAD to origin/main."""
+def _get_new_commits(max_lines=10, commit="origin/main"):
+    """Return list of oneline commit strings from HEAD to `commit`."""
     try:
-        return git_new_commits(_git_cmd, max_count=max_lines)
+        return git_new_commits(_git_cmd, max_count=max_lines, ref=commit)
     except RuntimeError:
         return []
 
 
-def _get_remote_changelog_preview(version, max_lines=15):
-    """Extract changelog section for a version from origin/main."""
+def _get_remote_changelog_preview(version, max_lines=15, commit="origin/main"):
+    """Extract changelog section for a version from `commit`."""
     try:
-        entry = git_remote_changelog_entry(_git_cmd, version, max_lines=max_lines)
+        entry = git_remote_changelog_entry(_git_cmd, version, max_lines=max_lines, ref=commit)
     except RuntimeError:
         return []
     return entry.split("\n") if entry else []
 
 
-def _cached_get_new_commits(remote_ver, max_lines=10):
-    """30s TTL cache around _get_new_commits, invalidated on remote_ver change."""
+def _cached_get_new_commits(commit, max_lines=10):
+    """30s TTL cache around _get_new_commits, invalidated when `commit` changes."""
     now = time.monotonic()
     with _update_lock:
-        if (_update_modal_cache["commits_ver"] == remote_ver
+        if (_update_modal_cache["commits_ver"] == commit
                 and now - _update_modal_cache["commits_ts"] < _UPDATE_MODAL_TTL):
             return _update_modal_cache["commits"]
     # Cache miss — release lock during git call to keep other render-path callers responsive
-    commits = _get_new_commits(max_lines=max_lines)
+    commits = _get_new_commits(max_lines=max_lines, commit=commit)
     with _update_lock:
         _update_modal_cache["commits_ts"] = now
-        _update_modal_cache["commits_ver"] = remote_ver
+        _update_modal_cache["commits_ver"] = commit
         _update_modal_cache["commits"] = commits
     return commits
 
 
-def _cached_get_remote_changelog_preview(version, max_lines=15):
-    """30s TTL cache around _get_remote_changelog_preview, invalidated on version change."""
+def _cached_get_remote_changelog_preview(version, commit, max_lines=15):
+    """30s TTL cache around _get_remote_changelog_preview, invalidated when `commit` changes."""
     now = time.monotonic()
     with _update_lock:
-        if (_update_modal_cache["changelog_ver"] == version
+        if (_update_modal_cache["changelog_ver"] == commit
                 and now - _update_modal_cache["changelog_ts"] < _UPDATE_MODAL_TTL):
             return _update_modal_cache["changelog"]
-    cl = _get_remote_changelog_preview(version, max_lines=max_lines)
+    cl = _get_remote_changelog_preview(version, max_lines=max_lines, commit=commit)
     with _update_lock:
         _update_modal_cache["changelog_ts"] = now
-        _update_modal_cache["changelog_ver"] = version
+        _update_modal_cache["changelog_ver"] = commit
         _update_modal_cache["changelog"] = cl
     return cl
 
 
-def _update_checks_worker():
-    """Background worker: run the 3 git safety checks and write result.
+def _update_checks_worker(commit="origin/main"):
+    """Background worker: run the git safety checks and write result.
     Mirrors _rls_check_worker: _checks_lock is acquired by the caller and
     released here in a finally block so the caller never blocks.
     F-01 / CACHE-10."""
     try:
-        warns = _update_checks()
+        warns = _update_checks(commit)
         now = time.monotonic()
         with _update_lock:
             _update_modal_cache["checks_ts"] = now
@@ -2346,8 +2358,8 @@ def _update_checks_worker():
         _checks_lock.release()
 
 
-def _cached_update_checks():
-    """Non-blocking TTL cache around _update_checks (3 git subprocess calls).
+def _cached_update_checks(commit="origin/main"):
+    """Non-blocking TTL cache around _update_checks (a few git subprocess calls).
 
     On cache miss: kick a daemon background refresh (non-blocking lock acquire)
     and immediately return the last cached value — the render frame never
@@ -2361,8 +2373,8 @@ def _cached_update_checks():
     # Cache is stale — try to kick a background refresh (non-blocking).
     if _checks_lock.acquire(blocking=False):
         try:
-            t = threading.Thread(target=_update_checks_worker, daemon=True,
-                                 name="update-checks")
+            t = threading.Thread(target=_update_checks_worker, args=(commit,),
+                                 daemon=True, name="update-checks")
             t.start()
         except Exception:  # noqa: BLE001
             _checks_lock.release()
@@ -2398,19 +2410,23 @@ def _get_update_result():
         return _update_result
 
 
-def _apply_update_worker():
-    """Background worker: re-run safety checks, then git pull --ff-only +
-    syntax check. Sets _update_result. The checks mirror the update.py CLI
-    guards (branch / clean tree / divergence / pinned origin) — the modal
-    render is advisory only, so the worker must enforce them itself."""
+def _apply_update_worker(commit):
+    """Background worker: re-run safety checks, then fast-forward to `commit`
+    (the one the modal showed) + syntax check. Sets _update_result. The checks
+    mirror the update.py CLI guards (branch / clean tree / divergence / lower
+    version / pinned origin) — the modal render is advisory only, so the worker
+    must enforce them itself."""
     recovery = None
     try:
-        warns = _update_checks()
+        if not commit:
+            _set_update_result("Update blocked: no checked version yet")
+            return
+        warns = _update_checks(commit)
         if warns:
             _set_update_result("Update blocked: " + "; ".join(_sanitize(w) for w in warns))
             return
         recovery = git_head_commit(_git_cmd)
-        git_pull_ff_only(lambda args: _git_cmd(args, timeout=30))
+        git_fast_forward(lambda args: _git_cmd(args, timeout=30), commit)
         _invalidate_update_modal_cache()
         bad = check_syntax_after_pull(_REPO_ROOT)
         if bad:
@@ -2422,31 +2438,39 @@ def _apply_update_worker():
 
 
 def _apply_update_action():
-    """Spawn background thread for update. Non-blocking."""
+    """Spawn background thread for update. Non-blocking; one at a time."""
     global _update_thread
+    if _update_thread is not None and _update_thread.is_alive():
+        return
     _set_update_result(_UPDATE_RUNNING)
     _update_thread = threading.Thread(
-        target=_apply_update_worker, name="update-apply", daemon=True
+        target=_apply_update_worker, args=(_rls_snapshot()["commit"],),
+        name="update-apply", daemon=True
     )
     _update_thread.start()
+
+
+def _clear_update_result():
+    """Forget a finished update when its modal closes; a running one stays."""
+    if _update_thread is None or not _update_thread.is_alive():
+        _set_update_result(None)
 
 
 def render_update_modal(cols, rows):
     """Render the update manager modal."""
     SW = cols
     buf = []
-    buf.append(sep(SW))
-    up_pad = max(0, SW - 6)
-    buf.append(f"{BG_BAR}{C_WHT}{B}UPDATE{R}{BG_BAR}{' ' * up_pad}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading("UPDATE", SW))
 
     rls = _rls_snapshot()  # atomic coherent read
     rls_s = rls["status"]
     remote_ver = rls.get("remote_ver")
+    commit = rls.get("commit")
 
     buf.append(f"{C_LABEL}CUR{R} {C_WHT}v{VERSION}{R}")
     if remote_ver:
-        buf.append(f"{C_LABEL}REM{R} {C_YEL if rls_s == 'update' else C_WHT}v{remote_ver}{R}")
+        buf.append(f"{C_LABEL}REM{R} {C_YEL if rls_s == 'update' else C_WHT}v{remote_ver}{R}"
+                   + (f" {C_MUT}commit {commit[:12]}{R}" if commit else ""))
     else:
         buf.append(f"{C_LABEL}REM{R} {C_MUT}unknown{R}")
 
@@ -2464,10 +2488,12 @@ def render_update_modal(cols, rows):
         buf.append(f"{C_MUT}Checked {age_str}{R}")
 
     buf.append(f"{C_LABEL}github.com/iM3SK/cc-aio-mon{R}")
+    footer = []
 
     if rls_s == "update" and remote_ver:
         # Show new commits — cached so we don't spam git subprocess every 50ms tick
-        commits = _cached_get_new_commits(remote_ver)
+        ref = commit or "origin/main"
+        commits = _cached_get_new_commits(ref)
         if commits:
             buf.append("")
             buf.append(f"{C_WHT}{B}NEW COMMITS{R}")
@@ -2476,7 +2502,7 @@ def render_update_modal(cols, rows):
                 buf.append(f"{C_TXT}{_sanitize(c_line)}{R}")
 
         # Changelog preview — cached
-        cl = _cached_get_remote_changelog_preview(remote_ver)
+        cl = _cached_get_remote_changelog_preview(remote_ver, ref)
         if cl:
             buf.append("")
             buf.append(f"{C_WHT}{B}CHANGELOG{R}")
@@ -2484,8 +2510,8 @@ def render_update_modal(cols, rows):
             for c_line in cl:
                 buf.append(f"{C_TXT}{_sanitize(c_line)}{R}")
 
-        # Safety warnings — cached (3 git subprocess calls inside)
-        warns = _cached_update_checks()
+        # Safety warnings — cached (git subprocess calls inside)
+        warns = _cached_update_checks(ref)
         if warns:
             buf.append("")
             buf.append(f"{C_YEL}{B}WARNINGS{R}")
@@ -2493,38 +2519,15 @@ def render_update_modal(cols, rows):
             for w in [_sanitize(x) for x in warns]:
                 buf.append(f"{C_YEL}{w}{R}")
 
-        ur = _get_update_result()
-        if ur:
-            buf.append("")
-            if ur == _UPDATE_RUNNING:
-                buf.append(f"{C_MUT}{spin_rls()} {ur}{R}")
-            elif "complete" in ur:
-                buf.append(f"{C_GRN}{B}{ur}{R}")
-            else:
-                buf.append(f"{C_RED}{B}{ur}{R}")
-            buf.append(sep(SW))
-            buf.append(f"{C_MUT}press any key to close{R}")
-        elif warns:
-            buf.append(sep(SW))
-            buf.append(f"{C_DIM}[{R}{C_LABEL}a{R}{C_DIM}]{C_MUT} apply (blocked by warnings above){R}")
-            buf.append(f"{C_MUT}press any key to close{R}")
-        else:
-            buf.append(sep(SW))
-            buf.append(f"{C_DIM}[{R}{C_LABEL}a{R}{C_DIM}]{C_MUT} apply{R}")
-            buf.append(f"{C_MUT}press any key to close{R}")
-
+        if not _get_update_result():
+            footer = [f"{_hk('a')}{C_MUT} apply{' (blocked by warnings above)' if warns else ''}{R}"]
     elif rls_s == "ok":
         buf.append(f"{C_GRN}{spin_rls()} Up to date{R}")
-        buf.append(sep(SW))
-        buf.append(f"{C_DIM}[{R}{C_LABEL}a{R}{C_DIM}]{C_MUT} apply (no update available){R}")
-        buf.append(f"{C_MUT}press any key to close{R}")
-
+    elif rls_s is None and _rls_check_off():
+        buf.append(f"{C_YEL}The update check is off (CC_AIO_MON_NO_UPDATE_CHECK=1).{R}")
+        buf.append(f"{C_MUT}Run update.py to check once.{R}")
     elif rls_s is None:
         buf.append(f"{C_MUT}{spin_rls()} Checking for updates...{R}")
-        buf.append(sep(SW))
-        buf.append(f"{C_DIM}[{R}{C_LABEL}a{R}{C_DIM}]{C_MUT} apply (checking...){R}")
-        buf.append(f"{C_MUT}press any key to close{R}")
-
     else:
         buf.append(f"{C_YEL}Could not check for updates.{R}")
         if rls_s == "no_git":
@@ -2533,11 +2536,17 @@ def render_update_modal(cols, rows):
             buf.append(f"{C_MUT}Network timeout — check your connection.{R}")
         else:
             buf.append(f"{C_MUT}Unknown error during check.{R}")
-        buf.append(sep(SW))
-        buf.append(f"{C_DIM}[{R}{C_LABEL}a{R}{C_DIM}]{C_MUT} apply (check failed){R}")
-        buf.append(f"{C_MUT}press any key to close{R}")
 
-    _window_buf(buf, rows)
+    # The result of an update shows whatever the last check says, and in full:
+    # after a failure it names the commit to go back to.
+    ur = _get_update_result()
+    if ur:
+        color = C_GRN + B if "complete" in ur else C_RED + B
+        text = f"{C_MUT}{spin_rls()} {ur}{R}" if ur == _UPDATE_RUNNING else f"{color}{ur}{R}"
+        buf.extend(["", *_wrap_ansi(text, SW)])
+    buf.extend([sep(SW), *footer, _close_hint()])
+
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2646,11 +2655,8 @@ def _skipped_large_line(n):
 def render_stats(cols, rows, period="all"):
     SW = cols
     buf = []
-    buf.append(sep(SW))
     title = f"TOKEN STATS  {_PERIOD_LABELS.get(period, period)}"
-    tp = max(0, SW - len(title))
-    buf.append(f"{BG_BAR}{C_WHT}{B}{title}{R}{BG_BAR}{' ' * tp}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading(title, SW))
 
     _stats_refresh_async(period)
     cached = transcripts._usage_cache.get(period)
@@ -2664,14 +2670,14 @@ def render_stats(cols, rows, period="all"):
         elif cached.get("error"):
             buf.append(f"{C_YEL}Unable to load token stats. Retrying shortly.{R}")
         else:
-            buf.append(f"{C_MUT}No transcript data found in ~/.claude/projects/{R}")
+            buf.append(f"{C_MUT}No transcripts in ~/.claude/projects/{R}")
             buf.append(f"{C_MUT}(stats appear after at least one CC session){R}")
         if overview.get("skipped_large"):
             buf.append(_skipped_large_line(overview["skipped_large"]))
         buf.append(sep(SW))
         buf.append(f"{C_DIM}[{R}{C_LABEL}1{R}{C_DIM}]{C_MUT}all [{R}{C_WHT}2{R}{C_DIM}]{C_MUT}7d [{R}{C_WHT}3{R}{C_DIM}]{C_MUT}30d{R}")
-        buf.append(f"{C_MUT}press any key to close{R}")
-        _window_buf(buf, rows)
+        buf.append(_close_hint())
+        _window_buf(buf, rows, cols=SW)
         return buf
 
     # -- Overview section --
@@ -2708,10 +2714,9 @@ def render_stats(cols, rows, period="all"):
         models.items(), key=lambda kv: _total_tokens(kv[1]), reverse=True
     )
 
-    buf.append(sep(SW))
-    mp = max(0, SW - 6)
-    buf.append(f"{BG_BAR}{C_WHT}{B}MODELS{R}{BG_BAR}{' ' * mp}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading("MODELS", SW))
+    # One label width, so the bars start in the same column (FBL has 3 letters).
+    label_w = max((len(" ".join(filter(None, _model_code(mid)))) for mid in models), default=0)
     for i, (mid, st) in enumerate(sorted_models):
         if i > 0:
             buf.append("")
@@ -2720,7 +2725,8 @@ def render_stats(cols, rows, period="all"):
         total_m = _total_tokens(st)
         pct = total_m / total_all * 100 if total_all else 0
         ver_tag = f" {C_MUT}{ver}{R}" if ver else ""
-        buf.append(f"{color}{B}{code}{R}{ver_tag} {mkbar(pct, color)}")
+        pad = " " * (label_w - len(" ".join(filter(None, (code, ver)))))
+        buf.append(f"{color}{B}{code}{R}{ver_tag}{pad} {mkbar(pct, color)}")
         buf.append(
             f"    {C_MUT}INP:{R} {color}{f_tok(st['input'])}{R}"
             f" {C_MUT}OUT:{R} {color}{f_tok(st['output'])}{R}"
@@ -2754,9 +2760,9 @@ def render_stats(cols, rows, period="all"):
 
     buf.append(sep(SW))
     buf.append(f"{C_DIM}[{R}{C_LABEL}1{R}{C_DIM}]{C_MUT}all [{R}{C_WHT}2{R}{C_DIM}]{C_MUT}7d [{R}{C_WHT}3{R}{C_DIM}]{C_MUT}30d{R}")
-    buf.append(f"{C_MUT}press any key to close{R}")
+    buf.append(_close_hint())
 
-    _window_buf(buf, rows)
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2829,16 +2835,13 @@ def _tool_abbr(name):
 def render_agents(data, cols, rows, active_only=False):
     """Modal: live subagent / Workflow fan-out for the watched session.
 
-    ``active_only`` hides idle (○) agents so a fresh fan-out isn't buried under
+    ``active_only`` hides finished (○) agents so a fresh fan-out isn't buried under
     history — a non-destructive "clear board" (nothing on disk is touched).
     """
     SW = cols
     buf = []
-    buf.append(sep(SW))
     title = "AGENTS  fan-out" + ("  [active]" if active_only else "")
-    pad = max(0, SW - len(title))
-    buf.append(f"{BG_BAR}{C_WHT}{B}{title}{R}{BG_BAR}{' ' * pad}{R}")
-    buf.append(sep(SW))
+    buf.extend(_heading(title, SW))
 
     tpath = (data or {}).get("transcript_path")
     d = transcripts._subagents_dir_for(tpath)
@@ -2853,20 +2856,20 @@ def render_agents(data, cols, rows, active_only=False):
             # Scan in flight, nothing cached yet (first open this TTL).
             buf.append(f"{C_MUT}Scanning subagents…{R}")
             buf.append(sep(SW))
-            buf.append(f"{C_MUT}press any key to close{R}")
-            _window_buf(buf, rows)
+            buf.append(_close_hint())
+            _window_buf(buf, rows, cols=SW)
             return buf
     if not info or not info["total"]:
         buf.append(f"{C_MUT}No subagents for this session.{R}")
-        buf.append(f"{C_MUT}(populated when Task or Workflow agents run){R}")
+        buf.append(f"{C_MUT}(filled by Task and Workflow agents){R}")
         buf.append(sep(SW))
-        buf.append(f"{C_MUT}press any key to close{R}")
-        _window_buf(buf, rows)
+        buf.append(_close_hint())
+        _window_buf(buf, rows, cols=SW)
         return buf
 
     buf.append(
         f"{C_GRN}{B}{info['active']}{R}{C_MUT} active{R} "
-        f"{C_DIM}/{R} {C_WHT}{B}{info['total']}{R}{C_MUT} total{R}    "
+        f"{C_DIM}/{R} {C_WHT}{B}{info['total']}{R}{C_MUT} total{R}  "
         f"{C_MUT}TOK{R} {C_WHT}{f_tok(info['total_tokens'])}{R}"
     )
     buf.append(sep(SW))
@@ -2874,7 +2877,7 @@ def render_agents(data, cols, rows, active_only=False):
     shown = [a for a in info["agents"] if a["active"]] if active_only else info["agents"]
     if active_only and not shown:
         idle = info["total"] - info["active"]
-        buf.append(f"{C_MUT}No active agents ({idle} idle hidden).{R}")
+        buf.append(f"{C_MUT}No active agents ({idle} others hidden).{R}")
     # Emit every agent; _window_buf provides the scrollable window (the old
     # rows-8 cap + "+N more" is gone — the list is now scrollable instead).
     for a in shown:
@@ -2892,11 +2895,13 @@ def render_agents(data, cols, rows, active_only=False):
         line = (f"{dot} {C_TXT}{disp}{R}  "
                 f"{C_WHT}{tok_str}{R} {C_MUT}tok{R}   {C_LABEL}{tool}{R}")
         buf.append(truncate(line, SW))
+    if info.get("not_shown"):
+        buf.append(f"{C_YEL}+{info['not_shown']} older agents, not read{R}")
 
     buf.append(sep(SW))
     filt = f"{C_WHT}all{R}{C_MUT}/active" if not active_only else f"{C_MUT}all/{R}{C_WHT}active{R}"
-    buf.append(f"{C_DIM}[{R}{C_LABEL}f{R}{C_DIM}]{C_MUT} {filt}{C_MUT}   ·   press any key to close{R}")
-    _window_buf(buf, rows)
+    buf.extend(_pack_items([f"{_hk('f')} {filt}{R}", _close_hint()], SW, gap="   "))
+    _window_buf(buf, rows, cols=SW)
     return buf
 
 
@@ -2973,8 +2978,7 @@ def render_picker(sessions, cols, rows, desktop=None, selected=None, loading=Fal
     W = cols
     desktop = desktop or []
     head = [sep(W)]
-    hp = max(0, W - len(f"CC AIO MON {VERSION}"))
-    head.append(f"{BG_BAR}{C_WHT}{B}CC AIO MON {VERSION}{R}{BG_BAR}{' ' * hp}{R}")
+    head.append(_bar(f"CC AIO MON {VERSION}", W))
     head.append(sep(W))
 
     if loading or (not sessions and not desktop):
@@ -2997,9 +3001,9 @@ def render_picker(sessions, cols, rows, desktop=None, selected=None, loading=Fal
     idx = 0
     sections = (
         ("CLI SESSIONS", "", _picker_order(sessions),
-         "No CLI session. Run claude in a terminal."),
+         "No CLI session. Start one with claude."),
         ("DESKTOP APP SESSIONS", "estimated from transcripts", _picker_order(desktop),
-         "No desktop app session in the last 48 h."),
+         "No desktop app session within 48 h."),
     )
     for n, (title, note, group, empty) in enumerate(sections):
         if n:
@@ -3018,8 +3022,8 @@ def render_picker(sessions, cols, rows, desktop=None, selected=None, loading=Fal
 
     foot = [
         sep(W),
-        f"{C_DIM}[{R}{C_LABEL}↑↓ jk{R}{C_DIM}]{C_MUT} move   [{R}{C_WHT}enter{R}{C_DIM}]{C_MUT} open   "
-        f"[{R}{C_WHT}q{R}{C_DIM}]{C_MUT} quit{R}",
+        *_pack_items([f"{_hk(k)}{C_MUT} {what}{R}" for k, what in (
+            ("↑↓ jk", "move"), ("enter", "open"), ("q", "quit"))], W, gap="   "),
     ]
     try:
         rows = max(1, int(rows))
@@ -3071,16 +3075,64 @@ def flush(buf, cols):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+_screen_on = False
+
+
+def _enter_screen():
+    """Raw keys and the alternate screen."""
+    global _screen_on
+    _setup_term()
+    sys.stdout.write(ALT_ON + ALT_SCROLL_ON + HIDE_CUR + CLR)
+    sys.stdout.flush()
+    _screen_on = True
+
+
+def _leave_screen():
+    """Give the terminal back as it was. Safe to call again."""
+    global _screen_on
+    if not _screen_on:
+        return
+    _restore_term()
+    sys.stdout.write(SHOW_CUR + ALT_SCROLL_OFF + ALT_OFF)
+    sys.stdout.flush()
+    _screen_on = False  # last: a failed write is tried again on exit
+
+
+_suspend_asked = False
+
+
+def _ask_suspend(*_args):
+    """Ctrl+Z. The signal can arrive inside a write to the terminal, where a
+    second one fails, so the main loop suspends between two frames."""
+    global _suspend_asked
+    _suspend_asked = True
+
+
+def _suspend():
+    """Hand the terminal to the shell, stop, take it back after `fg`."""
+    global _suspend_asked
+    _suspend_asked = False
+    _leave_screen()
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTSTP)
+    # Stopped here until SIGCONT.
+    signal.signal(signal.SIGTSTP, _ask_suspend)
+    _enter_screen()
+
+
 def _install_crash_logger():
     """Write uncaught exceptions to $TMPDIR/claude-aio-monitor/monitor-crash.log.
 
-    Alt screen buffer (\\033[?1049h) captures any Python traceback and the atexit
-    cleanup (\\033[?1049l) wipes it on exit — so without this hook, a crash looks
-    to the user like 'monitor just quit silently'. The crash log survives outside
-    the alt buffer for post-mortem diagnosis.
+    The alternate screen would swallow the traceback, so the hook leaves it
+    first; the error and the path of the log then stay in the terminal.
     """
 
     def excepthook(exc_type, exc_value, tb):
+        saved = None
+        try:
+            _leave_screen()
+        except Exception:
+            pass
         try:
             if ensure_data_dir(DATA_DIR):
                 log_path = DATA_DIR / "monitor-crash.log"
@@ -3094,10 +3146,12 @@ def _install_crash_logger():
                     f.write(f"encoding: stdout={sys.stdout.encoding}, fs={sys.getfilesystemencoding()}\n")
                     f.write("\n---\n")
                     traceback.print_exception(exc_type, exc_value, tb, file=f)
+                saved = log_path
         except Exception:
             pass  # never break exit on diag failure
-        # Defer to default handler so traceback also goes to stderr (post-cleanup)
         sys.__excepthook__(exc_type, exc_value, tb)
+        if saved is not None:
+            sys.stderr.write(f"The monitor crashed. Details: {saved}\n")
 
     sys.excepthook = excepthook
 
@@ -3162,10 +3216,11 @@ def main():
         _SINGLETON_LOCK_HANDLE = acquire_singleton_lock(DATA_DIR / "monitor.lock")
         if _SINGLETON_LOCK_HANDLE is None:
             sys.exit(
-                "Error: another monitor.py instance is already running.\n"
-                f"Lock file: {DATA_DIR / 'monitor.lock'} (inspect for PID)\n"
-                "Close the other instance, or delete the lock file if it is stale."
+                "Error: another monitor (or update.py --apply) is already running.\n"
+                "Quit it with q, or close its window, and start this one again.\n"
+                "Do not delete the lock file: it frees itself when that program ends."
             )
+        purge_data_dir(DATA_DIR)
     else:
         # FILE-IPC contract: the interactive monitor must hold the singleton
         # lock — running unlocked would race a second instance on snapshot
@@ -3189,22 +3244,20 @@ def main():
             "Use a terminal with ANSI support: Windows Terminal, iTerm2, xterm, Kitty, Alacritty."
         )
 
-    _setup_term()
-    sys.stdout.write(ALT_ON + ALT_SCROLL_ON + HIDE_CUR + CLR)
-    sys.stdout.flush()
+    _enter_screen()
 
     def cleanup(*_args):
         # Give an in-flight self-update worker a bounded moment to finish its
-        # post-pull syntax check before teardown (M-cross-1). The q-gate covers
+        # syntax check after an update before teardown (M-cross-1). The q-gate covers
         # interactive 'q'; this backstops signals and KeyboardInterrupt, which
         # bypass it.
         _join_update_worker()
-        _restore_term()
-        sys.stdout.write(SHOW_CUR + ALT_SCROLL_OFF + ALT_OFF)
-        sys.stdout.flush()
+        _leave_screen()
 
     atexit.register(cleanup)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    if hasattr(signal, "SIGTSTP"):
+        signal.signal(signal.SIGTSTP, _ask_suspend)
 
     sid = args.session
     sid_path = None     # transcript path when `sid` is a desktop app session
@@ -3240,10 +3293,12 @@ def main():
     last_hist = []
     data_interval = args.refresh / 1000
     tick = 0.05  # 50ms tick for responsive resize
-    last_data_load = 0.0  # monotonic timestamp of last data file read
+    last_data_load = float("-inf")  # monotonic timestamp of last data file read
 
     try:
         while True:
+            if _suspend_asked:
+                _suspend()
             cols, rows = shutil.get_terminal_size((80, 24))
             size_changed = (cols, rows) != last_size
             last_size = (cols, rows)
@@ -3254,7 +3309,7 @@ def main():
             k = poll_key()
             if k == "q":
                 if _update_thread is not None and _update_thread.is_alive():
-                    # Self-update worker is mid git-pull / post-pull syntax
+                    # Self-update worker is mid fast-forward / syntax
                     # check: refuse to quit so we don't kill the daemon and
                     # leave the repo fast-forwarded but never integrity-checked
                     # (M-cross-1). Falls through to a normal render tick; quit
@@ -3289,11 +3344,12 @@ def main():
                         _key_pushback[0] = k2  # real non-scroll key — next poll_key returns it
                         break
             # ── Modal-specific handlers first (priority) ──
-            elif show_update and k == "a" and _get_update_result() is None:
+            elif (show_update and k == "a" and _get_update_result() is None
+                  and _rls_snapshot()["status"] == "update"):
                 _apply_update_action()
             elif show_update and k is not None:
                 show_update = False
-                _set_update_result(None)
+                _clear_update_result()
             elif show_stats is not None and k in ("1", "2", "3"):
                 show_stats = _PERIOD_CYCLE[int(k) - 1]
             elif show_stats is not None and k is not None:
@@ -3302,6 +3358,7 @@ def main():
                 # Menu modal: dispatch key or close
                 if k == "r":
                     last_mt = 0
+                    last_data_load = float("-inf")  # now, not at the next interval
                 elif k == "s":
                     picker_sel = sid
                     sid = None
@@ -3330,7 +3387,7 @@ def main():
             elif show_pulse and k is not None:
                 show_pulse = False
             elif show_agents and k == "f":
-                # In-modal filter toggle: hide idle agents ("clear board").
+                # In-modal filter toggle: hide finished agents ("clear board").
                 agents_active_only = not agents_active_only
             elif show_agents and k is not None:
                 show_agents = False
@@ -3339,6 +3396,7 @@ def main():
             # ── Global handlers ──
             elif k == "r":
                 last_mt = 0
+                last_data_load = float("-inf")
             elif k == "s":
                 picker_sel = sid
                 sid = None
@@ -3354,13 +3412,13 @@ def main():
                 show_legend = False
                 show_stats = None
                 show_update = False
-                _set_update_result(None)
+                _clear_update_result()
             elif k == "l":
                 show_legend = not show_legend
                 show_menu = False
                 show_stats = None
                 show_update = False
-                _set_update_result(None)
+                _clear_update_result()
             elif k == "t":
                 if show_stats is not None:
                     show_stats = None
@@ -3368,18 +3426,18 @@ def main():
                     show_stats = "all"
                     show_legend = False
                     show_update = False
-                    _set_update_result(None)
+                    _clear_update_result()
             elif k == "c":
                 show_cost = not show_cost
                 show_menu = False
                 show_legend = False
                 show_stats = None
                 show_update = False
-                _set_update_result(None)
+                _clear_update_result()
             elif k == "u":
                 show_update = not show_update
                 if not show_update:
-                    _set_update_result(None)
+                    _clear_update_result()
                 show_legend = False
                 show_stats = None
                 show_pulse = False
@@ -3390,7 +3448,7 @@ def main():
                 show_stats = None
                 show_cost = False
                 show_update = False
-                _set_update_result(None)
+                _clear_update_result()
             elif k == "a":
                 show_agents = not show_agents
                 show_menu = False
@@ -3399,7 +3457,7 @@ def main():
                 show_cost = False
                 show_pulse = False
                 show_update = False
-                _set_update_result(None)
+                _clear_update_result()
 
             # Reset scroll whenever the active modal changes (open / switch /
             # close) so a new modal always starts at the top.
@@ -3414,7 +3472,7 @@ def main():
             # when there is no live session driving the gate.
             any_modal_open = (show_menu or show_cost or show_legend or show_agents
                               or show_pulse or show_update or show_stats is not None)
-            need_render = (size_changed or last_data is not None
+            need_render = (size_changed or last_data is not None or sid is None
                            or since_data >= data_interval or any_modal_open)
             if not need_render:
                 time.sleep(tick)
@@ -3422,6 +3480,7 @@ def main():
 
             # Update modal
             if show_update:
+                _rls_maybe_check(_RLS_OPEN_TTL)
                 try:
                     flush(render_update_modal(cols, rows), cols)
                 except (TypeError, ValueError, KeyError, OSError):

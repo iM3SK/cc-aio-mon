@@ -1,8 +1,7 @@
-# FILE-IPC CONTRACT: cc-aio-mon v1.21.5
+# FILE-IPC CONTRACT: cc-aio-mon v1.22.0
 
-**Status**: Active  
-**Version**: 1.20.2 (`SCHEMA_VERSION` = 1)\
-**Last Updated**: 2026-12-12\
+**Status**: Active\
+**Schema**: `SCHEMA_VERSION` = 1\
 **Source Truth**: `shared.py`, `statusline.py`, `monitor.py`, `transcripts.py`, `pulse.py`
 
 See also: [ARCHITECTURE.md](ARCHITECTURE.md) for module overview, [RELEASE.md](RELEASE.md) for release process.
@@ -51,7 +50,7 @@ Two long-running processes communicate solely via the filesystem—no sockets, p
 | Creates dir | Yes, via `mkdir(mode=0o700, exist_ok=True)` |
 | Unix permissions | 0o700 (rwx------); chmod'd even if umask restricts |
 | Windows permissions | Inherited from parent (default NTFS ACL) |
-| Return value | `True` if created/verified; `False` if symlink/junction/unsafe |
+| Return value | `True` if created/verified; `False` if symlink/junction/unsafe or owned by another user |
 | Idempotent | Yes (mkdir exists_ok=True) |
 
 **Safety Check**: `is_safe_dir(p)` (`shared.py`)
@@ -60,7 +59,9 @@ Rejects symlinks and reparse points (Windows junctions). Uses `lstat()` (TOCTOU-
 - Unix: `not S_ISDIR(st_mode) → False`
 - Windows: `st_file_attributes & 0x400 (FILE_ATTRIBUTE_REPARSE_POINT) → False`
 
-Callers must call `ensure_data_dir()` once at startup, then all file operations validate the dir via `is_safe_dir()`.
+**Owner check**: `is_own_dir(p)` (`shared.py`) — `is_safe_dir()`, and on Unix the directory must belong to the current user. The temp folder is writable by every account, so a directory created by somebody else is neither written nor read.
+
+Writers call `ensure_data_dir()`; every reader validates the dir via `is_own_dir()`.
 
 ---
 
@@ -129,7 +130,7 @@ Example: `$TMPDIR/claude-aio-monitor/default.json`
 1. Validate session ID via `_SID_RE`
 2. Ensure data directory (exit early if `not ensure_data_dir()`)
 3. Serialize `data` dict + metadata as single JSON object
-4. Write atomically: `NamedTemporaryFile` in same dir → `Path.replace(target)` (atomic rename, no fsync)
+4. Write atomically (`shared.atomic_write_text()`): `NamedTemporaryFile` in same dir → `Path.replace(target)` (atomic rename, no fsync)
 5. On disk-full or permission error: silently return (no exception raised)
 6. If snapshot write succeeds: append same entry + `"t": time.time()` to history JSONL
 
@@ -141,12 +142,12 @@ fd = tempfile.NamedTemporaryFile(
 )
 fd.write(snapshot)
 fd.close()
-pathlib.Path(fd.name).replace(target)  # atomic on all platforms
+_replace_file(pathlib.Path(fd.name), target)  # Path.replace(), tried again on Windows
 ```
 
 **Cross-platform atomicity**:
 - Unix: `rename()` is atomic
-- Windows: `Path.replace()` is atomic (internally uses `ReplaceFileW` if available, fallback to delete + rename)
+- Windows: `Path.replace()` calls `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`: a reader sees the old or the new file. Windows refuses it while another process has the target open; `_replace_file()` then tries again for up to `REPLACE_WAIT` (0.25 s). After that the write fails and the old file stays
 
 ### Reading (monitor.py)
 
@@ -156,7 +157,7 @@ pathlib.Path(fd.name).replace(target)  # atomic on all platforms
 def load_state(sid):
     if sid in RESERVED_SIDS or not _SID_RE.match(str(sid)):
         return None
-    if not is_safe_dir(DATA_DIR):
+    if not is_own_dir(DATA_DIR):
         return None
     raw = safe_read(DATA_DIR / f"{sid}.json", MAX_FILE_SIZE)
     if raw is None:
@@ -206,7 +207,7 @@ def load_state(sid):
 | `session_name` | str | CC | Explicit session name; picker and header label |
 | `transcript_path` | str | CC | Session transcript; read for the title, permission mode, cost breakdown and agents |
 | `cwd` | str | CC | Working directory; `--list` output |
-| `prompt_cache` | dict | CC | `warm`, `caching_observed`, `ttl`, `expires_at`, `recache_tokens_if_cold` (statusline CCH segment); `misses`, `last_miss_cause.causes` (dashboard `MISS:` after CRD/CWR) |
+| `prompt_cache` | dict | CC | `warm`, `caching_observed`, `ttl`, `expires_at`, `recache_tokens_if_cold` (statusline CCH segment); `ttl` also sets the price of the last request's cache writes in the cost modal; `misses`, `last_miss_cause.causes` (dashboard `MISS:` after CRD/CWR) |
 | `fast_mode` | bool | CC | Settings line `fast`; selects fast rates for the cost modal's last-request estimate |
 | `thinking.enabled` | bool | CC | Settings line `thinking off` when `false` |
 | `rate_limits` | dict | CC | Rate limit buckets: `{five_hour: {...}, seven_day: {...}}` |
@@ -216,7 +217,8 @@ def load_state(sid):
 | `rate_limits.seven_day` | dict | CC | 7-day rolling rate limit (same schema as five_hour) |
 | `rate_limits.seven_day.used_percentage` | float | CC | 0–100 |
 | `rate_limits.seven_day.resets_at` | float | CC | Unix epoch (seconds) when limit resets |
-| `rate_limits.spend_limit` | dict | CC | Spend limit bucket; stored, not displayed |
+| `rate_limits.spend_limit` | dict | CC | Spend limit of a company gateway: `used_percentage`, `resets_at`, optional `used_usd`, `limit_usd`, `period`; SPL segment and dashboard row |
+| `_limits_seen` | dict | statusline.main() | Per window `{used_percentage, resets_at, at}`: `at` is the epoch when this session first saw these numbers (`shared.stamp_limits()`). Snapshot only; absent when the session has no limits. See [Rate Limits](#rate-limits--account-wide-read-semantics) |
 | `t` | **not present in snapshot** | — | History only; added when appending to JSONL |
 
 **Forward Compatibility**: Monitor uses `dict.get()` (never KeyError) so unknown fields in future snapshots are silently ignored.
@@ -234,14 +236,17 @@ Not part of the snapshot: these come from the session transcript (`~/.claude/pro
 | `usage.input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens` | **consumed** — tokens and cost | |
 | `usage.cache_creation.ephemeral_1h_input_tokens` / `ephemeral_5m_input_tokens` | **consumed** — cost | 1-hour writes are priced at 2× input, 5-minute writes at the model's cache-write rate |
 | `usage.speed` | **consumed** — `_get_pricing()` | `"fast"` selects the fast-mode rates |
-| `usage.server_tool_use` | **consumed** — counts | Web search / fetch request counts (WSR / WFR); not priced |
+| `usage.server_tool_use` | **consumed** — counts | Server-side web search / fetch requests (WSR / WFR); not priced |
+| `tool_use` blocks named `WebSearch` / `WebFetch` | **consumed** — counts | Claude Code runs these tools itself; added to WSR / WFR |
+| `usage.inference_geo` | **consumed** — cost | `"us"` multiplies every token category by 1.1 |
+| `message.stop_reason` | **consumed** — agents | A final answer marks an agent as finished |
 | `custom-title.customTitle`, `ai-title.aiTitle` | **consumed** — labels | A rename (`custom-title`) wins over the generated title |
 | `entrypoint`, `cwd`, `requestedModel`, `timestamp` | **consumed** — desktop sessions | Origin tag, label, `[1m]` window hint, duration |
 | `api-request` records (`id`, `timestamp`) with `requestRef` (assistant records) | **consumed** — desktop sessions | API time of a request: from its `api-request` record to the last assistant record that refers to it |
 | `cost-state` records: `totalCostUSD`, `startTime` | **consumed** — desktop sessions, TDY / WEK | Claude Code's own session total, cumulative from `startTime`, written when a session closes. What it holds beyond the listed requests is added to the cost at the time of the record |
 | `toolUseResult.agentId` / `runId` | **consumed** — desktop sessions | Started agents and workflow runs; those without a transcript and not covered by a later `cost-state` are reported as missing |
 | `permissionMode` (user records), `effort` (assistant records) | **consumed** — settings line | Latest non-sidechain value; the statusline JSON has no permission mode, so CLI sessions read it here too (transcript head and tail only) |
-| `usage.iterations`, `usage.service_tier`, `usage.inference_geo`, `usage.output_tokens_details` | **ignored** | |
+| `usage.iterations`, `usage.service_tier`, `usage.output_tokens_details` | **ignored** | |
 
 ### Desktop app sessions (in memory only)
 
@@ -258,19 +263,23 @@ Not part of the snapshot: these come from the session transcript (`~/.claude/pro
 
 ### Rate Limits — account-wide read semantics
 
-`rate_limits` (5H/7D) are **per-account** — shared across every session — yet each
-session's statusline writes them only into its own snapshot, and an idle session's
-snapshot freezes. Reading them from a single session would surface stale/pre-reset
-values whenever another session was more recently active. The monitor therefore
-sources `rate_limits` from the **freshest snapshot across all sessions** (max
-`mtime`), via `monitor.cached_freshest_rate_limits()` (main-thread, 0.5 s TTL, same
+`rate_limits` are **per-account** — shared across every session — yet each
+session's statusline writes only what that session saw last. The file time does not
+tell how old the numbers are: Claude Code also redraws an idle session, with its old
+limits. The statusline therefore stores in `_limits_seen` when the numbers of each
+window last changed, and `shared.account_rate_limits()` takes **each window from the
+session whose numbers changed last** (the file time without a stamp). A time in the
+future counts as unknown (`shared.snapshot_time()`). Both programs use it: the
+statusline for its own line, the monitor through
+`monitor.cached_freshest_rate_limits()` (main-thread, 0.5 s TTL, same
 schema gate as `load_state`). `render_frame(..., rate_limits=<override>)` applies it;
 with no override the function falls back to the passed session's own field.
 
-**Age**: `monitor.cached_rate_limits_mtime()` returns the mtime of the snapshot
-behind the value (`render_frame(..., rate_limits_mtime=...)`). Past
-`shared.STALE_DIM_SEC` (30 min) the 5HL/7DL rows render dim with `(~13h old)`;
-FBL keeps its own age rule.
+**Age**: `monitor.cached_rate_limits_mtime()` returns per window the last write
+that still showed its numbers (`render_frame(..., rate_limits_mtime=...)`). Past
+`shared.STALE_DIM_SEC` (30 min) that window's row (5HL, 7DL, SPL) renders dim with
+`(~13h old)`; FBL keeps its own age rule. A window that the newest snapshot does not
+have is dropped once it is more than 30 minutes older than that snapshot.
 
 **Caveat**: snapshots carry **no account identifier**, so with multiple accounts
 running concurrently this may surface another account's limits. Single-account
@@ -387,19 +396,20 @@ After successful snapshot write:
 **Concurrency**: the append and the read→rewrite trim are serialized via a
 sidecar lock file `<sid>.jsonl.lock` (`shared.lock_file_handle()` — fcntl on
 Unix, msvcrt on Windows). Without it, a concurrent statusline append landing
-between the trim's read and its atomic replace would be silently lost. Lock
-failure degrades to the unlocked best-effort behaviour. The sidecar is tiny,
-never cleaned up, and is not a session file (no `.json`/`.jsonl` glob matches
-it).
+between the trim's read and its atomic replace would be silently lost. The writer
+waits at most `LOCK_WAIT` (2 s) for the lock, `load_history()` at most
+`LOCK_READ_WAIT` (0.05 s); after that both go on without it. The sidecar is empty,
+is not a session file (no `.json`/`.jsonl` glob matches it) and is deleted an hour
+after its last use once its history is gone.
 
 **Trim Policy** (`statusline.py`):
 
 - **Trigger**: File size > 1 MB (`MAX_FILE_SIZE`)
-- **Read**: the last 2 MB (`HISTORY_READ_MAX`, `shared.read_tail`); a larger file still yields its newest whole lines
+- **Read**: the last 10 MB (`HISTORY_AGGREGATE_MAX`, `shared.read_tail`); a larger file still yields its newest whole lines
 - **Trim target**: Last 1000 lines (`HISTORY_TRIM_TO`), at most `MAX_FILE_SIZE // 2` bytes including the daily baselines
 - **Daily baselines**: for the dropped part, the first and last cost of each of the newest 8 local days with entries (`HISTORY_DAILY_KEEP`) stay as compact lines `{"_schema_version", "_daily": 1, "t", "cost": {"total_cost_usd"}}` before the kept lines. `monitor.calc_cross_session_costs()` reads them like any entry, so TDY and WEK match an untrimmed history; `load_history()` skips them
 - **Atomic rewrite**: Temp file → replace (same pattern as snapshot)
-- **Malformed line handling**: Lines that fail `json.loads()` are silently dropped during trim
+- **Malformed line handling**: Kept lines that fail `json.loads()` are silently dropped during trim
 - **Best-effort**: OSError during trim is caught; original file left alone
 
 ### Reading (shared.py + monitor.py)
@@ -420,8 +430,9 @@ def load_history(sid, n=HISTORY_RATE_SAMPLES, data_dir=None):
     sid_s = str(sid)
     if not _SID_RE.match(sid_s) or sid_s in RESERVED_SIDS:
         return []
-    if not is_safe_dir(dd):
+    if not is_own_dir(dd):
         return []
+    # under the sidecar lock, waiting LOCK_READ_WAIT at most
     raw = read_tail(dd / f"{sid_s}.jsonl", HISTORY_READ_MAX)
     if raw is None:
         return []
@@ -464,13 +475,14 @@ Each line is a JSON object with these fields:
 |---|---|---|
 | `MAX_FILE_SIZE` | 1 MB (1048576) | Trim trigger threshold |
 | `HISTORY_READ_MAX` | 2 MB (2097152) | Bounded read cap (1 MB + 1 MB headroom) |
+| `HISTORY_AGGREGATE_MAX` | 10 MB | Bounded read cap of the trim and of the TDY / WEK scan |
 | `HISTORY_TRIM_TO` | 1000 lines | Target line count after trim |
 | `HISTORY_DAILY_KEEP` | 8 days | Active days whose cost baselines survive a trim |
 
 **Trim Workflow**:
 1. Write appends new JSONL line
 2. Check `path.stat().st_size > MAX_FILE_SIZE`
-3. If yes: read file (max 10 MB, `HISTORY_AGGREGATE_MAX`), split to lines, keep the daily baselines and the newest lines within the trim target, rewrite atomically
+3. If yes: read the end of the file (max 10 MB, `HISTORY_AGGREGATE_MAX`), split to lines, keep the daily baselines and the newest lines within the trim target, rewrite atomically
 4. On read/write error: silently return (file left alone)
 
 ---
@@ -479,7 +491,7 @@ Each line is a JSON object with these fields:
 
 ### Purpose
 
-Persistent log of Anthropic API stability samples (fetched every 30 sec). **Not a reader IPC channel**: the monitor renders the pulse modal from the in-process `pulse.get_pulse_snapshot()` (thread-safe in-memory read), never from this file. `pulse.jsonl` exists for persistence across restarts (startup seeding/cleanup) and for external tooling.
+Persistent log of Anthropic API stability samples (fetched every 30 sec). **Not a reader IPC channel**: the monitor renders the pulse modal from the in-process `pulse.get_pulse_snapshot()` (thread-safe in-memory read), never from this file. `pulse.jsonl` is a log for external tooling. At start the monitor only removes old records from it; the smoothed score and P50/P95 begin empty and build up from new samples.
 
 ### Full Path
 
@@ -502,7 +514,7 @@ rec = {
     "level": snap.get("level"),      # "ok" | "degraded" | "bad" | "error"
     "indicator": snap.get("indicator"),  # "none" | "maintenance" | "minor" | "major" | "critical"
     "incidents": len(snap.get("incidents") or []),  # incident count
-    "latency_ms": snap.get("latency_ms"),  # float | None (HTTPS round-trip)
+    "latency_ms": snap.get("latency_ms"),  # float | None (failed or HTTP 5xx)
     "error": snap.get("error"),      # error tag if fetch failed ("HTTP 503", "timeout", etc.)
 }
 line = json.dumps(rec) + "\n"
@@ -537,7 +549,7 @@ No temp file; appends directly. Rotation guard called after every `ROTATE_CHECK_
 | `level` | str | "ok" \| "degraded" \| "bad" \| "error" |
 | `indicator` | str | "none" \| "maintenance" \| "minor" \| "major" \| "critical" |
 | `incidents` | int | Count of active incidents on status page |
-| `latency_ms` | float \| None | API ping latency (TLS + HTTP round-trip); None if timeout/error |
+| `latency_ms` | float \| None | API ping latency (TLS + HTTP round-trip); None if timeout, error or an HTTP 5xx answer |
 | `error` | str \| None | Error tag if fetch failed; None if success |
 
 **Sampling Interval**: ~30 sec (`FETCH_INTERVAL`)
@@ -565,7 +577,7 @@ Example: `$TMPDIR/claude-aio-monitor/monitor-crash.log`
 
 **Function**: `_install_crash_logger()` (`monitor.py`)
 
-Installed once at startup via `sys.excepthook = excepthook`. Captures any uncaught exception. (Snippet below is abbreviated for readability — the real implementation also writes platform / Python version / encoding metadata before the traceback.)
+Installed once at startup via `sys.excepthook = excepthook`. Captures any uncaught exception. The hook leaves the alternate screen first, so the traceback and the path of the log stay readable in the terminal.
 
 ```python
 def excepthook(exc_type, exc_value, tb):
@@ -575,7 +587,8 @@ def excepthook(exc_type, exc_value, tb):
             rotate_crash_log(log_path, always=True)  # always preserve prior traceback
             with open(log_path, "w", encoding="utf-8") as f:
                 f.write(f"monitor v{VERSION} crashed at {time.ctime()}\n")
-                f.write(f"PID {os.getpid()}\n")
+                f.write(f"platform: {sys.platform}, python: {sys.version}\n")
+                f.write(f"encoding: stdout={sys.stdout.encoding}, fs={sys.getfilesystemencoding()}\n")
                 f.write("\n---\n")
                 traceback.print_exception(exc_type, exc_value, tb, file=f)
     except Exception:
@@ -608,8 +621,9 @@ The crash log retains **the two most recent crashes** (current + `.log.1`). Rota
 ### Content Format
 
 ```
-monitor v1.12.0 crashed at Wed May 22 14:30:45 2026
-PID 12345
+monitor v1.22.0 crashed at Sat Dec 26 14:30:45 2026
+platform: win32, python: 3.14.0 (…)
+encoding: stdout=utf-8, fs=utf-8
 
 ---
 Traceback (most recent call last):
@@ -734,9 +748,8 @@ User can inspect: `cat $TMPDIR/claude-aio-monitor/monitor.lock` to see which pro
 
 `--list` prints sessions and exits. It does not change any live session data,
 but `list_sessions()` applies the same retention purge as the interactive
-monitor: orphan `*.tmp` older than 60 s, snapshots past `DEAD_SESSION_TTL`,
-histories past `HISTORY_RETENTION_SEC` and snapshots without a model name older
-than 1 h are deleted. Bypasses lock acquisition:
+monitor (see [Retention](#retention)); it also deletes snapshots without a model
+name older than 1 h. Bypasses lock acquisition:
 
 ```python
 if ensure_data_dir(DATA_DIR):
@@ -753,7 +766,7 @@ Multiple `--list` invocations can run concurrently with monitor or each other.
 
 | Aspect | Guarantee | Cross-Platform Notes |
 |---|---|---|
-| Write | Atomic via temp file + `Path.replace()` | Windows: uses `ReplaceFileW` if available; Unix: atomic `rename()` |
+| Write | Atomic via temp file + `Path.replace()` | Windows: `MoveFileExW`, tried again for 0.25 s while a reader has the file open; Unix: atomic `rename()` |
 | Concurrent reads | Safe during replace (OS handles) | Reader sees old or new, never torn file |
 | fsync | **Not used** | Relies on OS buffering + FS guarantees |
 | Disk full | Temp file cleaned up; original file untouched | Exception caught; no partial file |
@@ -762,9 +775,9 @@ Multiple `--list` invocations can run concurrently with monitor or each other.
 
 | Aspect | Guarantee | Notes |
 |---|---|---|
-| Append | Non-atomic write to existing file | Concurrent appends may interleave; reader sees any subset of complete lines |
-| Trim | Atomic via temp file + replace | Same pattern as snapshot |
-| Concurrent reads | Safe; reader may skip partially-written line (ends mid-JSON) | `splitlines()` stops at `\n`; incomplete line dropped by `json.loads()` |
+| Append | Non-atomic write under `<sid>.jsonl.lock` | Without the lock (2 s wait over, or refused) appends may interleave; reader sees any subset of complete lines |
+| Trim | Atomic via temp file + replace, under the same lock | Same pattern as snapshot |
+| Concurrent reads | Safe; `load_history()` takes the lock for up to 0.05 s; reader may skip partially-written line (ends mid-JSON) | `splitlines()` stops at `\n`; incomplete line dropped by `json.loads()` |
 | Line boundaries | Caller ensures each `write(entry + "\n")` | `\n` delimiter is critical for splitter |
 
 ### Pulse Log (`pulse.jsonl`)
@@ -830,8 +843,8 @@ No deprecated fields yet. When a field is retired:
 | Path separator (`\` vs `/`) | `pathlib.Path` normalizes automatically |
 | Junctions / reparse points | Rejected by `is_safe_dir()` (checks `FILE_ATTRIBUTE_REPARSE_POINT`) |
 | Temp dir location | `%LOCALAPPDATA%\Temp\` (typically `C:\Users\<user>\AppData\Local\Temp`) |
-| File locking | `msvcrt.locking()` with LK_NBLCK (non-blocking) |
-| fsync absence | Relies on NTFS buffering + atomic ReplaceFileW |
+| File locking | `msvcrt.locking()` with LK_NBLCK (non-blocking, polled up to the wait limit) |
+| fsync absence | Relies on NTFS buffering + `MoveFileExW` |
 
 ### Unix / Linux / macOS
 
@@ -839,8 +852,8 @@ No deprecated fields yet. When a field is retired:
 |---|---|
 | Permissions | 0o700 (rwx------) enforced on dir; chmod'd even if umask restricts |
 | Symlinks | Rejected by `is_safe_dir()` via `lstat()` (TOCTOU-resistant) |
-| Temp dir | Usually `/tmp` or environment-specific via `tempfile.gettempdir()` |
-| File locking | `fcntl.flock()` with LOCK_EX \| LOCK_NB (exclusive non-blocking) |
+| Temp dir | Linux usually `/tmp`, macOS `/var/folders/<hash>/T/`; via `tempfile.gettempdir()` |
+| File locking | `fcntl.flock()` with LOCK_EX \| LOCK_NB (exclusive non-blocking, polled up to the wait limit) |
 | Atomicity | `rename()` system call is atomic (OS guarantee) |
 
 ### WSL / MSYS
@@ -855,14 +868,24 @@ No deprecated fields yet. When a field is retired:
 
 | File | Purpose | Writer(s) | Reader(s) | Atomicity | Lifetime |
 |---|---|---|---|---|---|
-| `<sid>.json` | Session snapshot | statusline | monitor | Atomic replace | Marked inactive after 30 min idle; purged after 48 h |
+| `<sid>.json` | Session snapshot | statusline | monitor, statusline (account limits) | Atomic replace | Marked inactive after 30 min idle; purged after 48 h |
 | `<sid>.jsonl` | Session history | statusline | statusline (rates), monitor (trends) | Atomic trim; non-atomic append | Trimmed to 1000 lines @ 1 MB; purged 8 days after its last write (7-day WEK window + 1 day), so it outlives its snapshot |
-| `pulse.jsonl` | API stability log (persistence only — monitor displays from in-memory `get_pulse_snapshot()`) | pulse.py (worker) | pulse.py (startup seed), external tools | Atomic trim; non-atomic append | Trimmed to 500 lines @ 1 MB; startup cleanup drops >24h entries |
+| `<sid>.jsonl.lock` | Serializes append, trim and read of the history | statusline, monitor | — | fcntl/msvcrt lock | Deleted 1 h after its last use once the history is gone |
+| `purge.stamp` | Time of the last daily purge (its mtime; empty) | statusline | statusline | Atomic replace | Persistent, rewritten once a day |
+| `pulse.jsonl` | API stability log (persistence only — monitor displays from in-memory `get_pulse_snapshot()`) | pulse.py (worker) | pulse.py (startup cleanup, rotation), external tools | Atomic trim; non-atomic append | Trimmed to 500 lines @ 1 MB; startup cleanup drops >24h entries |
 | `monitor-crash.log` | Crash traceback | monitor (excepthook) | User (post-mortem) | None (diagnostic only) | Rotated to `.log.1` on every crash (v1.12.2+); size guard still applies for non-crash callers |
-| `monitor.lock` | Singleton lock | monitor | monitor (check at startup) | Atomic fcntl/msvcrt | Process lifetime; auto-released on exit |
+| `monitor.lock` | Singleton lock | monitor, `update.py --apply` | the same two (check at startup) | Atomic fcntl/msvcrt | Process lifetime; auto-released on exit |
 | `fable-refresh.stamp` | Usage refresh backoff (epoch of last attempt) | statusline, monitor | statusline, monitor | Atomic replace | Persistent, rewritten at most once per TTL |
 | `fable-refresh.lock` | Usage refresher singleton lock | statusline `--refresh-fable` | statusline `--refresh-fable` | Atomic fcntl/msvcrt | Helper lifetime |
 | `fable-refresh-settings.json` | `claude -p --settings` file (hooks disabled); reserved stem | statusline `--refresh-fable` | Claude Code CLI | Atomic replace | Persistent, rewritten per refresh |
+
+### Retention
+
+`shared.purge_data_dir()` deletes orphan `*.tmp` older than 60 s, snapshots older than
+`DEAD_SESSION_TTL` (48 h), histories older than `HISTORY_RETENTION_SEC` (8 days) and
+`*.jsonl.lock` files without a history older than 1 h. The statusline runs it at most
+once a day (`purge.stamp`), the monitor at start and whenever it lists sessions. Files
+with a reserved or invalid name stay.
 
 ---
 
@@ -913,7 +936,9 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 **Functions** (with source)
 - `ensure_data_dir()` – `shared.py`
-- `is_safe_dir()` – `shared.py`
+- `is_safe_dir()`, `is_own_dir()` – `shared.py`
+- `account_rate_limits()`, `window_time()`, `stamp_limits()` – `shared.py`
+- `purge_data_dir()` – `shared.py`
 - `safe_read()` – `shared.py`
 - `load_history()` – `shared.py`
 - `load_state()` – `monitor.py`
@@ -923,6 +948,5 @@ All IPC is best-effort. No exceptions are raised to the user—errors are logged
 
 ---
 
-**Document Version**: 1.21.5\
-**Last Verified**: 2026-12-25  
-**Status**: Production
+**Document Version**: 1.22.0\
+**Last Verified**: 2026-12-26

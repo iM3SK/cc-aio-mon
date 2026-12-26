@@ -6,7 +6,7 @@
 
 - **Python 3.8+** — `python3 --version` to check
 - **Claude Code CLI** with statusline support
-- **Truecolor terminal** — Terminal.app (macOS 10.12+), iTerm2, Kitty, or Alacritty
+- **Truecolor terminal** — Terminal.app (macOS 26+), iTerm2, Kitty, or Alacritty
 - **Git** — included with Xcode Command Line Tools
 
 ## Step 1 — Verify Python
@@ -80,10 +80,10 @@ To update to the latest version:
 ```bash
 cd ~/.cc-aio-mon
 python3 update.py             # check only
-python3 update.py --apply     # check + apply
+python3 update.py --apply     # check + apply (quit the monitor first)
 ```
 
-Restart Claude Code after updating. See [README — Updating](../README.md#updating) for full details.
+Quit the monitor before `--apply` (the update refuses to run next to it) and start it again afterwards. Claude Code does not need a restart. See [README — Updating](../README.md#updating) for full details.
 
 ## Troubleshooting
 
@@ -99,9 +99,9 @@ Restart Claude Code after updating. See [README — Updating](../README.md#updat
   > Note: on macOS `$TMPDIR` resolves to a per-user path like `/var/folders/.../T/`, not `/tmp`.
 - Test: `echo '{"context_window": {"used_percentage": 42}}' | python3 ~/.cc-aio-mon/statusline.py`
 
-**Raw escape codes visible**
-- Terminal.app supports truecolor since macOS 10.12.
-- Test: `python3 -c "print('\033[32mGREEN\033[0m')"`
+**Raw escape codes or wrong colors**
+- Terminal.app supports truecolor since macOS 26. On an older macOS use iTerm2, Kitty or Alacritty.
+- Test: `python3 -c "print('\033[38;2;163;190;140mGREEN\033[0m')"` prints a soft green word.
 
 **`python3` not found after brew install**
 - Run `brew link python` or use the full path: `/opt/homebrew/bin/python3`.
@@ -111,13 +111,15 @@ Restart Claude Code after updating. See [README — Updating](../README.md#updat
 The Anthropic Pulse worker (`p` in the dashboard) performs unauthenticated HTTPS requests every 30 s to:
 
 - `status.claude.com` — public status JSON
-- `api.anthropic.com` — liveness probe (expects 401/405)
+- `api.anthropic.com` — liveness probe (expects 401/405; a 5xx answer counts as a failure)
 
-No credentials, no user data, no request body is sent. If you are behind a restrictive firewall, disable the worker with `CC_AIO_MON_NO_PULSE=1`. The hourly release check (`git fetch` from GitHub) has its own switch; for zero outbound traffic, disable both:
+No credentials, no user data, no request body is sent. If you are behind a restrictive firewall, disable the worker with `CC_AIO_MON_NO_PULSE=1`. Two more things use the network, each with its own switch: the hourly release check (`git fetch` from GitHub) and the usage refresher, which starts your own `claude` command (it contacts Anthropic with your login) for the FBL row and the limits of desktop app sessions. For zero outbound traffic, disable all three:
 
 ```bash
-CC_AIO_MON_NO_PULSE=1 CC_AIO_MON_NO_UPDATE_CHECK=1 python3 monitor.py
+CC_AIO_MON_NO_PULSE=1 CC_AIO_MON_NO_UPDATE_CHECK=1 CC_AIO_MON_FABLE_REFRESH_SEC=0 python3 monitor.py
 ```
+
+The statusline starts the refresher too: add `"CC_AIO_MON_FABLE_REFRESH_SEC": "0"` to the `env` block of Claude Code's `settings.json`.
 
 ## CI status
 

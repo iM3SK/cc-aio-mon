@@ -15,7 +15,7 @@ die() {
 }
 
 matches() {
-    printf '%s\n' "$diff_text" | grep -E -- "$1" >/dev/null
+    printf '%s\n' "$diff_text" | LC_ALL=C grep -aE -- "$1" >/dev/null
     local statuses=("${PIPESTATUS[@]}")
     [ "${statuses[0]}" -eq 0 ] || die
     [ "${statuses[1]}" -le 1 ] || die
@@ -44,9 +44,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
             --diff-filter=ACMRT --no-ext-diff --no-textconv "$commit" -- 2>/dev/null |
         (
             found=0
+            shopt -s nocasematch
             while IFS= read -r -d '' f; do
-                case "$f" in
-                    *.pem|*.key|*.crt|*.p12|credentials.json|.env|.env.*|.envrc|secrets/*|*.log)
+                # The folder prefix makes the names match at any depth.
+                case "/$f" in
+                    *.pem|*.key|*.crt|*.p12|*.pfx|*.env|*/.env.*|*/.envrc|*/credentials.json|*/secrets/*|*.log)
                         # Do not echo paths: they may contain terminal controls
                         # or credential-equivalent content.
                         echo "BLOCKED: sensitive filename in outgoing commit $commit" >&2
@@ -63,8 +65,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
         diff_text=$(git diff-tree --root -m --no-commit-id --no-renames -r -p \
             --no-color --no-ext-diff --no-textconv --diff-filter=ACMRT "$commit" -- \
-            '*.py' '*.sh' '*.ps1' '*.md' '*.yml' '*.yaml' '*.json' 2>/dev/null) || die
-        # Block obvious credential patterns in diff content (heuristic, not exhaustive)
+            2>/dev/null) || die
+        # Block obvious credential patterns in every text file, whatever its
+        # name (heuristic, not exhaustive); Git leaves binary content out.
         if matches 'sk-ant-[a-zA-Z0-9_-]{20,}'; then
             echo "BLOCKED: Anthropic API key pattern (sk-ant-*) in diff" >&2
             fail=1
@@ -93,7 +96,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
             echo "BLOCKED: Stripe key pattern (sk_live/sk_test/rk_live/pk_live) in diff" >&2
             fail=1
         fi
-        if matches '-----BEGIN ((RSA|DSA|EC|OPENSSH|PGP) PRIVATE KEY|PRIVATE KEY|ENCRYPTED PRIVATE KEY)-----'; then
+        if matches '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----'; then
             echo "BLOCKED: Private key block in diff" >&2
             fail=1
         fi

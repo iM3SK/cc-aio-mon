@@ -46,8 +46,9 @@ If you add a new env var, add it here in the same commit.
   still opens but receives no data and stays at `AWAITING DATA`.
 - **When to set:** offline use, restricted egress, CI environments,
   privacy-sensitive setups that should not contact Anthropic. It does not
-  stop the hourly release check; for zero outbound traffic also set
-  `CC_AIO_MON_NO_UPDATE_CHECK=1`.
+  stop the hourly release check or the usage refresher; for zero outbound
+  traffic also set `CC_AIO_MON_NO_UPDATE_CHECK=1` and
+  `CC_AIO_MON_FABLE_REFRESH_SEC=0`.
 
 ### `CC_AIO_MON_REMOTE`
 
@@ -55,7 +56,7 @@ If you add a new env var, add it here in the same commit.
 - **Default:** unset → `origin` must point at the canonical
   `iM3SK/cc-aio-mon` GitHub repo (https / ssh forms accepted)
 - **Read by:** `shared.py` (`verify_origin_remote`), enforced by the
-  `update.py` CLI and the monitor's update modal before any `git pull`
+  `update.py` CLI and the monitor's update modal before any update
 - **Effect:** overrides the pinned-origin check for self-update. Set it to
   your fork's remote URL (must match `git remote get-url origin` exactly)
   to keep self-update working on a fork.
@@ -144,7 +145,7 @@ shells; new thresholds go under `CC_AIO_MON_*`.
 - **Default:** `50.0`
 - **Read by:** `shared.py` → exported as `shared.WARN_PCT`
 - **Effect:** percentage threshold at which `CTX` / `5HL` / `FBL` / `7DL` /
-  `CTR` flip from green to yellow. `CHR` uses its miss rate (100 − hit rate)
+  `SPL` / `CTR` flip from green to yellow. `CHR` uses its miss rate (100 − hit rate)
   against the same threshold.
 - **Parser:** `shared._env_pct` — invalid, empty, non-finite (`nan`, `inf`)
   and out-of-range (outside 0–100) values silently fall back to the default
@@ -195,14 +196,14 @@ have a documented diagnostic anchor.
   in a plain terminal they are usually unset → `os.get_terminal_size()`
 - **Read by:** `statusline.py` (`_get_terminal_width`, `COLUMNS` only) and
   `monitor.py` (`shutil.get_terminal_size`, both)
-- **Effect:** terminal-size override. The statusline uses the width to drop
-  trailing segments; the dashboard uses width and height for its layout.
+- **Effect:** terminal-size override. The statusline stays 4 columns below the
+  width and drops trailing segments that do not fit; the dashboard uses width and height for its layout.
 
 ### `TMPDIR` / `TMP` / `TEMP`
 
 - **Type:** path
-- **Default:** OS default (`/tmp` on Unix, `%LOCALAPPDATA%\Temp` on
-  Windows)
+- **Default:** OS default (`/tmp` on Linux, `/var/folders/…/T` on macOS,
+  `%LOCALAPPDATA%\Temp` on Windows)
 - **Read by:** `tempfile.gettempdir()` indirectly via `shared.DATA_DIR`
 - **Effect:** root for `$TMPDIR/claude-aio-monitor/` — the IPC directory
   that holds session snapshots, JSONL history, the singleton lock, the

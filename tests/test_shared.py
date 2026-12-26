@@ -12,11 +12,17 @@ import sys
 import pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+import tests  # noqa: F401  (private temp folder: before the modules under test)
+
 import json
 import os
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -33,6 +39,15 @@ from shared import (
     is_safe_dir,
     ensure_data_dir,
 )
+
+class TestSuiteIsolation(unittest.TestCase):
+
+    def test_data_folder_is_private_to_the_suite(self):
+        root = pathlib.Path(tests.TEST_TMP).resolve()
+        for path in (shared.DATA_DIR, pathlib.Path(tempfile.gettempdir())):
+            path = path.resolve()
+            self.assertTrue(path == root or root in path.parents, path)
+
 
 class TestSanitize(unittest.TestCase):
 
@@ -237,41 +252,69 @@ class TestEnsureDataDir(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class TestRunGitEnvWhitelist(unittest.TestCase):
 
+    def _run(self, **env):
+        """(argv, environment) git was started with."""
+        proc = MagicMock(returncode=0)
+        proc.communicate.return_value = ("", "")
+        with patch("shared.subprocess.Popen", return_value=proc) as m, \
+             patch("shared._GIT_BIN", shared._GIT_BIN or os.path.abspath("git")), \
+             patch.dict("os.environ", env):
+            shared.run_git(["status"], cwd=".", timeout=5)
+        return m.call_args[0][0], m.call_args[1]["env"]
+
     def test_git_ssh_command_not_propagated(self):
-        from unittest.mock import patch as _patch, MagicMock
-        with _patch("subprocess.run",
-                    return_value=MagicMock(returncode=0, stdout="", stderr="")) as m:
-            with _patch.dict("os.environ",
-                             {"GIT_SSH_COMMAND": "evil", "PATH": "/usr/bin"},
-                             clear=False):
-                from shared import run_git
-                run_git(["status"], cwd=".", timeout=5)
-        env_arg = m.call_args[1]["env"]
-        self.assertNotIn("GIT_SSH_COMMAND", env_arg)
-        self.assertIn("PATH", env_arg)
-        self.assertEqual(env_arg["GIT_TERMINAL_PROMPT"], "0")
+        env = self._run(GIT_SSH_COMMAND="evil", PATH="/usr/bin")[1]
+        self.assertNotIn("GIT_SSH_COMMAND", env)
+        self.assertIn("PATH", env)
 
     def test_git_terminal_prompt_always_set(self):
-        from unittest.mock import patch as _patch, MagicMock
-        with _patch("subprocess.run",
-                    return_value=MagicMock(returncode=0, stdout="", stderr="")) as m:
-            from shared import run_git
-            run_git(["status"], cwd=".", timeout=5)
-        self.assertEqual(m.call_args[1]["env"].get("GIT_TERMINAL_PROMPT"), "0")
+        self.assertEqual(self._run(GIT_TERMINAL_PROMPT="1")[1].get("GIT_TERMINAL_PROMPT"), "0")
+
+    def test_ssh_agent_reaches_git(self):
+        # A key that only the agent holds must work for a git@ origin.
+        env = self._run(SSH_AUTH_SOCK="/run/agent.1", SSH_AGENT_PID="1")[1]
+        self.assertEqual(env.get("SSH_AUTH_SOCK"), "/run/agent.1")
 
     def test_git_binary_resolved_to_absolute_path(self):
         # SEC (PATH injection): argv[0] must be the import-time absolute
         # resolution, not a bare "git" re-resolved per call (on Windows
         # CreateProcess would even consult the CWD).
-        from unittest.mock import patch as _patch, MagicMock
-        if shared._GIT_BIN is None:
-            self.skipTest("git not installed")
-        with _patch("subprocess.run",
-                    return_value=MagicMock(returncode=0, stdout="", stderr="")) as m:
-            shared.run_git(["status"], cwd=".", timeout=5)
-        argv0 = m.call_args[0][0][0]
-        self.assertEqual(argv0, shared._GIT_BIN)
-        self.assertTrue(os.path.isabs(argv0))
+        self.assertTrue(os.path.isabs(self._run()[0][0]))
+
+
+class TestRunGitTimeout(unittest.TestCase):
+    """The limit holds although a child of git keeps the output pipe open."""
+
+    def test_ends_within_the_limit_with_a_hanging_child(self):
+        # Stands in for git: starts a child that inherits stdout and waits, as
+        # git-remote-https does with a server that never answers.
+        child = "import time; time.sleep(30)"
+        code = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}]).wait()"
+        real = subprocess.Popen
+        if sys.platform != "win32":  # git ends its children itself on SIGTERM
+            code = ("import signal, subprocess, sys; "
+                    f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
+                    "signal.signal(signal.SIGTERM, lambda *a: (p.kill(), sys.exit(1))); p.wait()")
+
+        def popen(argv, **kw):
+            if argv[:1] == ["fake-git"]:
+                kw.pop("env", None)
+                argv = [sys.executable, "-c", code]
+            return real(argv, **kw)
+
+        t0 = time.monotonic()
+        with patch("shared._GIT_BIN", "fake-git"), patch("shared.subprocess.Popen", side_effect=popen):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                shared.run_git(["fetch"], cwd=".", timeout=1)
+        self.assertLess(time.monotonic() - t0, 12)
+
+    def test_kill_tree_uses_absolute_taskkill_on_windows(self):
+        with patch("shared.sys.platform", "win32"), patch("shared.subprocess.run") as run, \
+             patch.dict("os.environ", {"SystemRoot": r"C:\Windows"}):
+            shared.kill_process_tree(MagicMock(pid=4242))
+        # os.path.join uses "/" when the test runs on Linux/macOS.
+        argv0 = run.call_args[0][0][0].replace("/", "\\").lower()
+        self.assertEqual(argv0, r"c:\windows\system32\taskkill.exe")
 
 
 class TestNumRejectsOverflowAndNonFinite(unittest.TestCase):
@@ -369,6 +412,44 @@ class TestVerifyOriginRemote(unittest.TestCase):
             problem = shared.verify_origin_remote(pathlib.Path("."))
             self.assertIsNotNone(problem)
             self.assertIn("evil", problem)
+
+    def _problem(self, url, **env):
+        with patch("shared.run_git", return_value=self._cp(out=url + "\n")), \
+             patch.dict(os.environ, env):
+            return shared.verify_origin_remote(pathlib.Path("."))
+
+    def test_similar_urls_rejected(self):
+        for url in ("https://github.com/iM3SK/cc-aio-mon-evil",
+                    "https://github.com/iM3SK/cc-aio-mon.git.evil.example",
+                    "https://github.com/iM3SK/cc-aio-mon/evil",
+                    "https://github.com.evil.example/iM3SK/cc-aio-mon",
+                    "https://evil.example/iM3SK/cc-aio-mon",
+                    "https://evil.example/github.com/iM3SK/cc-aio-mon",
+                    "https://evil.example/https://github.com/iM3SK/cc-aio-mon",
+                    "git@evil.example:iM3SK/cc-aio-mon.git",
+                    "http://github.com/iM3SK/cc-aio-mon",
+                    "file:///github.com/iM3SK/cc-aio-mon",
+                    "https://github.com/iM3SK/cc-aio-mon\nx"):
+            self.assertIn("unexpected origin URL", self._problem(url) or "", url)
+
+    def test_override_must_be_https_or_ssh(self):
+        # Even when origin matches it exactly.
+        for url in ("http://example.com/f.git", "file:///tmp/f", "ext::sh -c evil", "/tmp/f"):
+            self.assertIn("must be an https or ssh", self._problem(url, CC_AIO_MON_REMOTE=url) or "", url)
+
+    def test_credentials_never_reach_the_message(self):
+        secret = "hunter2fixture"
+        for url, env in (
+            (f"https://user:{secret}@example.com/x.git", {}),
+            (f"https://{secret}@example.com/x.git", {}),
+            (f"https://example.com/x.git?token={secret}", {}),
+            ("https://example.com/x.git", {"CC_AIO_MON_REMOTE": f"https://{secret}@example.com/y.git"}),
+            (f"https://{secret}@example.com/x.git", {"CC_AIO_MON_REMOTE": "https://example.com/y.git"}),
+            ("x", {"CC_AIO_MON_REMOTE": f"http://{secret}@example.com/y.git"}),
+        ):
+            problem = self._problem(url, **env)
+            self.assertNotIn(secret, problem)
+            self.assertIn("example.com", problem)
 
     def test_missing_origin_rejected(self):
         with patch("shared.run_git", return_value=self._cp(rc=2)):
@@ -1603,8 +1684,8 @@ class TestPrePushHistory(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "Windows forbids newline filenames")
     def test_newline_filename(self):
         base = self.commit("readme.txt")
-        tip = self.commit("prefix\n.env")
-        # This filename is not .env: its newline must not become another path.
+        tip = self.commit("prefix\n.envrc")
+        # This filename is not .envrc: its newline must not become another path.
         self.assertEqual(self.run_hook([(tip, base, "refs/heads/main")]).returncode, 0)
         tip = self.commit("prefix\nfile.log")
         self.assertEqual(self.run_hook([(tip, base, "refs/heads/main")]).returncode, 1)
@@ -1628,6 +1709,29 @@ class TestPrePushHistory(unittest.TestCase):
         self.assertNotIn(fake.encode("ascii"), result.stdout + result.stderr)
 
 
+    def _blocked(self, name, content="harmless fixture\n"):
+        base = self.git("rev-parse", "HEAD")
+        tip = self.commit(name, content)
+        result = self.run_hook([(tip, base, "refs/heads/main")])
+        self.assertIn(result.returncode, (0, 1), result.stderr)
+        return result.returncode == 1
+
+    def test_sensitive_names_are_blocked_in_any_folder(self):
+        self.commit("readme.txt")
+        for name in ("app/.env", "app/config/credentials.json", "app/secrets/note.txt", "app/.env.local",
+                     "prod.env", "app/Server.KEY"):
+            self.assertTrue(self._blocked(name), name)
+        for name in ("app/environment.txt", "docs/credentials.md", "secretsauce/a.txt"):
+            self.assertFalse(self._blocked(name), name)
+
+    def test_content_of_every_text_file_is_checked(self):
+        self.commit("readme.txt")
+        fake = "ghp_" + "X" * 36  # Synthetic, never a working credential.
+        pgp = "-----BEGIN PGP PRIVATE " + "KEY BLOCK-----\n"
+        for name, content in (("config.toml", fake), ("Dockerfile", "ENV T=" + fake), ("notes.txt", pgp),
+                              ("a.pub", "-----BEGIN PGP PUBLIC KEY BLOCK-----\n")):
+            self.assertEqual(self._blocked(name, content), name != "a.pub", name)
+
     def test_git_diff_failure_blocks_after_successful_enumeration(self):
         wrapper = self.root / "git-failure.sh"
         wrapper.write_text('git() { if [ "$1" = "diff-tree" ]; then return 42; fi; '
@@ -1647,6 +1751,88 @@ class TestPrePushHistory(unittest.TestCase):
                                 (bad, base, "refs/heads/other")])
         self.assertEqual(result.returncode, 1)
         self.assertIn(b"sensitive filename", result.stderr)
+
+
+class TestReleaseSteps(unittest.TestCase):
+    """The blocks docs/RELEASE.md Section 5 tells the maintainer to paste."""
+
+    ROOT = pathlib.Path(shared.__file__).resolve().parent
+    SHA = "a1" * 20
+    # git and gh only note how they were called.
+    STUBS = ('''
+git() { echo "git $*" >> "$LOG"; case "$1" in show) echo 'VERSION = "9.8.7"';; esac; }
+gh() { echo "gh $*" >> "$LOG"
+  case "$1 $2" in
+    "pr checks") return "$CHECKS";;
+    "pr view") echo "$SHA";;
+    "run list") echo 77;;
+    "run watch") return "$SMOKE";;
+  esac; }
+python3() { case "$*" in *VERSION*) echo 9.8.7;; esac; }
+grep() { case "$*" in *CHANGELOG.md) return 0;; esac; command grep "$@"; }
+''')
+
+    def setUp(self):
+        import shutil
+        self.bash = shutil.which("bash")
+        git = shutil.which("git")
+        if sys.platform == "win32" and git:
+            candidate = pathlib.Path(git).parent.parent / "bin" / "bash.exe"
+            if candidate.is_file():
+                self.bash = str(candidate)
+        if not self.bash:
+            self.skipTest("bash required")
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.tmp = pathlib.Path(td.name)
+        (self.tmp / "stubs.sh").write_bytes(self.STUBS.encode("utf-8"))
+
+    def run_bash(self, *args, stdin="", checks=0, smoke=0):
+        log = self.tmp / "log"
+        log.write_text("", encoding="utf-8")
+        env = {**os.environ, "BASH_ENV": (self.tmp / "stubs.sh").as_posix(), "LOG": log.as_posix(),
+               "SHA": self.SHA, "CHECKS": str(checks), "SMOKE": str(smoke)}
+        out = subprocess.run([self.bash, *args], input=stdin.encode("utf-8"), env=env, cwd=str(self.ROOT),
+                             capture_output=True, timeout=60)
+        return out, log.read_text(encoding="utf-8")
+
+    def printed(self):
+        out, _ = self.run_bash("scripts/release.sh", "9.8.7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        text = out.stdout.decode("utf-8")
+        blocks = re.findall(r"^\(\n.*?^\)$", text, re.M | re.S)
+        self.assertEqual(len(blocks), 2, text)
+        self.assertNotIn("X.Y.Z", text)
+        return blocks
+
+    def test_script_prints_the_documented_blocks(self):
+        doc = (self.ROOT / "docs" / "RELEASE.md").read_text(encoding="utf-8")
+        for block in self.printed():
+            self.assertIn(block.replace("V=9.8.7", "V=X.Y.Z"), doc)
+
+    def test_a_failed_step_stops_the_tag(self):
+        block = self.printed()[1]
+        ready = block.replace('SUMMARY=""', 'SUMMARY="line"')
+        self.assertNotEqual(block, ready)
+        for script, kw in ((block, {}), (ready, {"checks": 1}), (ready, {"smoke": 1}),
+                           (ready.replace("V=9.8.7", "V=9.8.6"), {})):
+            # What follows the pasted block still runs, as in a terminal.
+            out, log = self.run_bash("-s", stdin=script + "\necho after\n", **kw)
+            self.assertIn(b"after", out.stdout)
+            self.assertNotIn("git tag", log)
+            self.assertNotIn("git push", log)
+
+    def test_the_tag_points_at_the_checked_commit(self):
+        ready = self.printed()[1].replace('SUMMARY=""', 'SUMMARY="line"')
+        out, log = self.run_bash("-s", stdin=ready + "\n")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = log.splitlines()
+        tag = [i for i, ln in enumerate(lines) if ln.startswith("git tag -s v9.8.7 ")]
+        self.assertEqual(len(tag), 1, log)
+        self.assertTrue(lines[tag[0]].endswith(" " + self.SHA), log)
+        self.assertGreater(tag[0], next(i for i, ln in enumerate(lines) if ln.startswith("gh run watch 77")))
+        self.assertIn(f"git merge-base --is-ancestor {self.SHA} origin/main", lines)
+        self.assertEqual(lines[-1], "git push origin v9.8.7")
 
 
 class TestFCdExplicitNow(unittest.TestCase):
@@ -1729,7 +1915,8 @@ class TestSelfUpdateGitQueries(unittest.TestCase):
             (shared.git_new_commits, (5,), ["log", "--oneline", "--max-count=5", "HEAD..origin/main"], ""),
             (shared.git_remote_changelog_entry, ("1.2.3",), ["show", "origin/main:CHANGELOG.md"], ""),
             (shared.git_head_commit, (), ["rev-parse", "--verify", "HEAD"], self.SHA + "\n"),
-            (shared.git_pull_ff_only, (), ["pull", "--ff-only", "origin", "main"], ""),
+            (shared.git_remote_commit, (), ["rev-parse", "--verify", "origin/main^{commit}"], self.SHA + "\n"),
+            (shared.git_fast_forward, (self.SHA,), ["merge", "--ff-only", self.SHA], ""),
         ]
         for fn, extra, command, stdout in cases:
             with self.subTest(fn=fn.__name__, extra=extra):
@@ -1746,7 +1933,8 @@ class TestSelfUpdateGitQueries(unittest.TestCase):
             (shared.git_new_commits, (), "Failed to read new commits"),
             (shared.git_remote_changelog_entry, ("1.2.3",), "Failed to read remote changelog"),
             (shared.git_head_commit, (), "Could not read recovery commit"),
-            (shared.git_pull_ff_only, (), "git pull failed"),
+            (shared.git_remote_commit, (), "Could not read origin/main"),
+            (shared.git_fast_forward, (self.SHA,), "git fast-forward failed"),
         ]
         for fn, extra, message in cases:
             with self.subTest(fn=fn.__name__):
@@ -1769,6 +1957,33 @@ class TestSelfUpdateGitQueries(unittest.TestCase):
         self.assertEqual(shared.git_remote_changelog_entry(self._git(changelog), "1.2.3", max_lines=2),
                          "## v1.2.3 — x\n")
         self.assertEqual(shared.git_remote_changelog_entry(self._git(changelog), "9.9.9"), "")
+
+    def test_reads_everything_from_one_commit(self):
+        for fn, extra, command in (
+            (shared.git_ahead_behind, (), f"HEAD...{self.SHA}"),
+            (shared.git_remote_version, (), f"{self.SHA}:shared.py"),
+            (shared.git_new_commits, (None,), f"HEAD..{self.SHA}"),
+            (shared.git_remote_changelog_entry, ("1.2.3", None), f"{self.SHA}:CHANGELOG.md"),
+        ):
+            with self.subTest(fn=fn.__name__):
+                git = self._git('VERSION = "1.2.3"' if fn is shared.git_remote_version else "0 0")
+                fn(git, *extra, self.SHA)
+                self.assertEqual(git.calls[0][-1], command)
+
+    def test_downgrade(self):
+        for current, offered, expected in (
+            ("1.2.3", "1.2.2", True), ("1.10.0", "1.9.9", True), ("2.0", "1.99", True),
+            ("1.2.3", "1.2.3", False), ("1.2", "1.2.0", False), ("1.2.0", "1.2", False),
+            ("1.9.0", "1.10.0", False), ("1.2.3", "1.2.3-beta", False),
+        ):
+            self.assertIs(shared.is_downgrade(current, offered), expected, (current, offered))
+
+    def test_fast_forward_takes_only_a_full_object_id(self):
+        for commit in ("origin/main", "", "--help", self.SHA[:12]):
+            git = self._git()
+            with self.assertRaises(ValueError):
+                shared.git_fast_forward(git, commit)
+            self.assertEqual(git.calls, [])
 
     def test_bad_output_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -1955,12 +2170,12 @@ class TestResolveProject(unittest.TestCase):
         p = shared.resolve_project(self._data(project_dir=self.shop), cfg)
         self.assertEqual(p["label"], "Sh[2Jop")
 
-    def test_lone_surrogate_is_removed(self):
+    def test_lone_surrogate_is_replaced(self):
         # a JS tool cutting an emoji by UTF-16 units writes this; printing it
         # raised UnicodeEncodeError in main() and killed the whole line
         cfg = {"projects": [{"path": self.shop, "label": "ab\ud83d"}]}
         p = shared.resolve_project(self._data(project_dir=self.shop), cfg)
-        self.assertEqual(p["label"], "ab")
+        self.assertEqual(p["label"], "ab\ufffd")
         p["label"].encode("utf-8")
 
     def test_invisible_only_label_is_empty(self):
@@ -2048,9 +2263,9 @@ class TestEffortLevel(unittest.TestCase):
             with self.subTest(data=data):
                 self.assertEqual(shared.effort_level(data), "")
 
-    def test_strips_controls_bidi_zero_width_and_lone_surrogates(self):
+    def test_strips_controls_bidi_zero_width_and_replaces_lone_surrogates(self):
         level = "\x1b[2Jh\u202ei\u200bg\ufeffh\ud83d"
-        self.assertEqual(shared.effort_level({"effort": {"level": level}}), "[2Jhigh")
+        self.assertEqual(shared.effort_level({"effort": {"level": level}}), "[2Jhigh\ufffd")
 
     def test_cut_to_max(self):
         level = shared.effort_level({"effort": {"level": "x" * 40}})
@@ -2066,6 +2281,283 @@ class TestPowerShellScripts(unittest.TestCase):
         for path in scripts:
             with self.subTest(script=path.name):
                 self.assertTrue(path.read_bytes().isascii())
+
+
+class TestSurrogates(unittest.TestCase):
+
+    def test_half_of_an_emoji_can_be_printed(self):
+        text = shared._sanitize("Fix \ud83d bug \udca9 \U0001f600")
+        self.assertEqual(text, "Fix \ufffd bug \ufffd \U0001f600")
+        text.encode("utf-8")
+
+
+class TestForeignDataDir(unittest.TestCase):
+    """A data folder of another account (shared temp folder on Unix) is not read."""
+
+    def test_only_the_owner_is_trusted(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            uid = d.stat().st_uid
+            with patch.object(shared.sys, "platform", "linux"), patch("shared.is_safe_dir", return_value=True):
+                with patch.object(os, "geteuid", return_value=uid, create=True):
+                    self.assertTrue(shared.is_own_dir(d))
+                with patch.object(os, "geteuid", return_value=uid + 1, create=True):
+                    self.assertFalse(shared.is_own_dir(d))
+        self.assertFalse(shared.is_own_dir(d))
+
+    def test_no_reader_uses_a_foreign_folder(self):
+        import monitor
+        import statusline
+        limits = {"five_hour": {"used_percentage": 99}}
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            (d / "s1.json").write_text(json.dumps(
+                {"session_id": "s1", "model": {"display_name": "X"}, "rate_limits": limits,
+                 "_limits_seen": {"five_hour": {"at": now}}}),
+                encoding="utf-8")
+            (d / "s1.jsonl").write_text("".join(json.dumps(
+                {"t": now - 60 + i, "cost": {"total_cost_usd": i}}) + "\n" for i in (1, 2)), encoding="utf-8")
+
+            def read():
+                shared._limits_memo.clear()
+                return (monitor.list_sessions(), monitor.load_state("s1"), monitor.load_history("s1"),
+                        monitor.calc_cross_session_costs()[1], shared.account_rate_limits(d, now)[0],
+                        statusline._limits_seen("s1"))
+
+            with patch.object(monitor, "DATA_DIR", d), patch.object(statusline, "DATA_DIR", d):
+                self.assertTrue(all(read()), read())
+                foreign = MagicMock(return_value=False)
+                with patch.object(shared, "is_own_dir", foreign), patch.object(monitor, "is_own_dir", foreign), \
+                     patch.object(statusline, "is_own_dir", foreign):
+                    self.assertFalse(any(read()), read())
+                    old = now - 400 * 86400
+                    os.utime(d / "s1.json", (old, old))
+                    shared.purge_data_dir(d, now)
+            self.assertTrue((d / "s1.json").exists())
+
+
+class TestTokenFormat(unittest.TestCase):
+
+    def test_no_rounding_over_the_unit(self):
+        for n, text in ((0, "--"), (999, "999"), (1000, "1.0k"), (99_949, "99.9k"),
+                        (100_000, "100k"), (999_499, "999k"), (999_500, "1M"), (1_000_000, "1M"),
+                        (1_250_000, "1.2M"), (9_949_999, "9.9M"), (9_950_000, "10M"), (123_400_000, "123M")):
+            self.assertEqual(shared.f_tok(n), text, n)
+
+
+class TestHistoryLock(unittest.TestCase):
+    """The lock beside <sid>.jsonl really keeps writers and readers apart."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.dir = pathlib.Path(td.name)
+        self.holder = open(self.dir / "s1.jsonl.lock", "a", encoding="utf-8")
+        self.addCleanup(self.holder.close)
+        self.assertTrue(shared.lock_file_handle(self.holder))
+
+    def _release_later(self, delay, before=lambda: None):
+        def run():
+            time.sleep(delay)
+            before()
+            shared.unlock_file_handle(self.holder)
+        t = threading.Thread(target=run)
+        t.start()
+        self.addCleanup(t.join)
+
+    def test_waits_for_the_holder_and_not_longer_than_told(self):
+        with open(self.dir / "s1.jsonl.lock", "a", encoding="utf-8") as other:
+            t0 = time.monotonic()
+            self.assertFalse(shared.lock_file_handle(other, 0.1))
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self._release_later(0.1)
+            self.assertTrue(shared.lock_file_handle(other, 5))
+            shared.unlock_file_handle(other)
+
+    def test_reader_waits_for_a_writer(self):
+        hist = self.dir / "s1.jsonl"
+        hist.write_text('{"t": 1}\n{"t": ', encoding="utf-8")
+        self._release_later(0.1, lambda: hist.write_text('{"t": 1}\n{"t": 2}\n', encoding="utf-8"))
+        with patch.object(shared, "LOCK_READ_WAIT", 5):
+            self.assertEqual([e["t"] for e in shared.load_history("s1", data_dir=self.dir)], [1, 2])
+
+    def test_reader_does_without_the_lock_soon(self):
+        (self.dir / "s1.jsonl").write_text('{"t": 1}\n', encoding="utf-8")
+        t0 = time.monotonic()
+        self.assertEqual(len(shared.load_history("s1", data_dir=self.dir)), 1)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_statusline_appends_only_with_the_lock(self):
+        import statusline
+        hist = self.dir / "s1.jsonl"
+        early = []
+        self._release_later(0.2, lambda: early.append(hist.exists()))
+        with patch.object(statusline, "DATA_DIR", self.dir):
+            statusline.write_shared_state({"session_id": "s1"})
+        self.assertEqual(early, [False])
+        self.assertTrue(hist.exists())
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows refuses to replace an open file")
+class TestReplaceOpenFile(unittest.TestCase):
+
+    def test_snapshot_survives_a_reader(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td) / "s1.json"
+            target.write_text("old", encoding="utf-8")
+            reader = open(target, encoding="utf-8")
+            t = threading.Timer(0.05, reader.close)
+            t.start()
+            try:
+                self.assertTrue(shared.atomic_write_text(target, "new"))
+            finally:
+                t.join()
+            self.assertEqual(target.read_text(encoding="utf-8"), "new")
+            with open(target, encoding="utf-8"):
+                t0 = time.monotonic()
+                self.assertFalse(shared.atomic_write_text(target, "x"))
+                self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual([p.name for p in pathlib.Path(td).iterdir()], ["s1.json"])
+
+
+class TestAccountLimits(unittest.TestCase):
+
+    NOW = 1_790_000_000.0
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.dir = pathlib.Path(td.name)
+        shared._limits_memo.clear()
+        self.addCleanup(shared._limits_memo.clear)
+
+    @staticmethod
+    def _rl(pct, key="five_hour"):
+        return {key: {"used_percentage": pct, "resets_at": 1_790_009_000}}
+
+    def _snap(self, sid, rl, written, at=None):
+        seen = {k: {"at": at} for k in rl} if at else {}
+        path = self.dir / f"{sid}.json"
+        path.write_text(json.dumps({"rate_limits": rl, "_limits_seen": seen}), encoding="utf-8")
+        os.utime(path, (written, written))
+
+    def _get(self, **kw):
+        return shared.account_rate_limits(self.dir, self.NOW, **kw)
+
+    def test_unchanged_numbers_keep_their_time(self):
+        first = shared.stamp_limits(self._rl(10), {}, 100)
+        self.assertEqual(first["five_hour"]["at"], 100)
+        again = shared.stamp_limits(self._rl(10), first, 200)
+        self.assertEqual(again["five_hour"]["at"], 100)
+        self.assertEqual(shared.stamp_limits(self._rl(11), again, 300)["five_hour"]["at"], 300)
+        self.assertEqual(shared.stamp_limits({}, again, 300), again)
+        # A time from a clock that ran ahead, or junk, does not stay.
+        self.assertEqual(shared.stamp_limits(self._rl(10), first, 50)["five_hour"]["at"], 50)
+        self.assertEqual(shared.stamp_limits(self._rl(10), "x", 50)["five_hour"]["at"], 50)
+
+    def test_redrawn_idle_session_does_not_beat_a_working_one(self):
+        self._snap("idle", self._rl(10), self.NOW - 1, at=self.NOW - 7200)
+        self._snap("busy", self._rl(60), self.NOW - 30, at=self.NOW - 30)
+        rl, at = self._get()
+        self.assertEqual(rl["five_hour"]["used_percentage"], 60)
+        self.assertAlmostEqual(at["five_hour"], self.NOW - 30, delta=1)
+
+    def test_each_window_comes_from_its_newest_source(self):
+        self._snap("a", self._rl(1), self.NOW - 10, at=self.NOW - 10)
+        self._snap("b", self._rl(2, "seven_day"), self.NOW - 500, at=self.NOW - 500)
+        rl, at = self._get()
+        self.assertEqual({k: v["used_percentage"] for k, v in rl.items()}, {"five_hour": 1, "seven_day": 2})
+        self.assertAlmostEqual(at["five_hour"], self.NOW - 10, delta=1)
+        self.assertAlmostEqual(at["seven_day"], self.NOW - 500, delta=1)
+
+    def test_window_the_newest_source_lacks_goes_when_old(self):
+        self._snap("left", self._rl(80, "spend_limit"), self.NOW - 36000, at=self.NOW - 36000)
+        self.assertIn("spend_limit", self._get()[0])  # nobody knows better
+        own = {**self._rl(20), **self._rl(40, "seven_day")}
+        rl, at = self._get(own=(own, shared.stamp_limits(own, {}, self.NOW)))
+        self.assertEqual(rl, own)
+        self.assertEqual(at, {"five_hour": self.NOW, "seven_day": self.NOW})
+
+    def test_window_time(self):
+        self.assertEqual(shared.window_time({"a": 5.0, "b": None}, "a"), 5.0)
+        self.assertIsNone(shared.window_time({"a": 5.0, "b": None}, "b"))
+        self.assertIsNone(shared.window_time({"a": 5.0}, "c"))
+        self.assertEqual(shared.window_time(7.0, "c"), 7.0)
+        self.assertIsNone(shared.window_time(None, "c"))
+
+    def test_same_numbers_seen_again_are_fresh(self):
+        self._snap("a", self._rl(5), self.NOW - 5000, at=self.NOW - 5000)
+        self._snap("b", self._rl(5), self.NOW - 5, at=self.NOW - 5)
+        self.assertAlmostEqual(self._get()[1]["five_hour"], self.NOW - 5, delta=1)
+
+    def test_file_from_the_future_loses(self):
+        self._snap("future", self._rl(10), self.NOW + 86400)
+        self._snap("now", self._rl(60), self.NOW - 30)
+        self.assertEqual(self._get()[0]["five_hour"]["used_percentage"], 60)
+        self.assertEqual(shared.snapshot_time(self.NOW + 5, self.NOW), self.NOW + 5)
+        self.assertEqual(shared.snapshot_time(self.NOW + shared.FUTURE_SLACK + 1, self.NOW), 0.0)
+
+    def test_own_event_and_skipped_files(self):
+        self._snap("s1", self._rl(99), self.NOW - 1, at=self.NOW - 1)
+        self._snap("stats", self._rl(98), self.NOW, at=self.NOW)
+        self.assertEqual(self._get(skip_sid="s1"), (None, None))
+        own = self._rl(20)
+        rl, at = self._get(own=(own, shared.stamp_limits(own, {}, self.NOW)), skip_sid="s1")
+        self.assertEqual((rl, at), (own, {"five_hour": self.NOW}))
+
+
+class TestPurgeDataDir(unittest.TestCase):
+
+    NOW = 1_790_000_000.0
+    DAY = 86400
+
+    def _run(self, files, **kw):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for name, age in files.items():
+                (d / name).write_text("{}", encoding="utf-8")
+                os.utime(d / name, (self.NOW - age,) * 2)
+            shared.purge_data_dir(d, self.NOW, **kw)
+            return {p.name for p in d.iterdir()}
+
+    def test_what_goes_and_what_stays(self):
+        stay = {"live.json": 60, "live.jsonl": 60, "live.jsonl.lock": 30 * self.DAY,
+                "week.jsonl": 8 * self.DAY - 60, "week.jsonl.lock": 30 * self.DAY, "two.json": 2 * self.DAY - 60,
+                "new.tmp": 30, "fresh.jsonl.lock": 60,
+                "stats.json": 90 * self.DAY, "pulse.jsonl": 90 * self.DAY, "rls.json": 90 * self.DAY,
+                "monitor.lock": 90 * self.DAY, "monitor-crash.log": 90 * self.DAY}
+        go = {"dead.json": 2 * self.DAY + 60, "dead.jsonl": 8 * self.DAY + 60,
+              "dead.jsonl.lock": self.DAY, "gone.jsonl.lock": 2 * 3600, "old.tmp": 120}
+        self.assertEqual(self._run({**stay, **go}), set(stay))
+
+    def test_once_per_interval(self):
+        dead = {"dead.json": 3 * self.DAY}
+        self.assertEqual(self._run({**dead, "purge.stamp": 3600}, every=self.DAY), {"dead.json", "purge.stamp"})
+        self.assertEqual(self._run({**dead, "purge.stamp": 2 * self.DAY}, every=self.DAY), {"purge.stamp"})
+        self.assertEqual(self._run(dead, every=self.DAY), {"purge.stamp"})
+
+
+class TestWarnBrnEnv(unittest.TestCase):
+
+    def test_unusable_values_fall_back(self):
+        code = "import shared; print(shared.WARN_BRN)"
+        for given, used in (("nan", "3.0"), ("inf", "3.0"), ("-1", "3.0"), ("abc", "3.0"), ("", "3.0"),
+                            ("0", "0.0"), ("1.5", "1.5")):
+            out = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=True,
+                                 env={**os.environ, "CLAUDE_WARN_BRN": given},
+                                 cwd=str(pathlib.Path(shared.__file__).parent))
+            self.assertEqual(out.stdout.strip(), used, given)
+
+
+class TestWholeStringPatterns(unittest.TestCase):
+
+    def test_trailing_newline_is_not_part_of_an_id(self):
+        import transcripts
+        self.assertTrue(shared._SID_RE.match("abc"))
+        self.assertIsNone(shared._SID_RE.match("abc\n"))
+        self.assertIsNone(shared._SID_RE.match("nul"))
+        self.assertNotEqual(transcripts._model_label("claude-opus-5-5\n"), "Opus 5.5")
 
 
 if __name__ == "__main__":

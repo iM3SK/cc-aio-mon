@@ -5,7 +5,7 @@
 #
 # Validates that the working tree is ready to cut version X.Y.Z and runs the
 # full gate (version bump check, CHANGELOG entry, compile check, test suite),
-# then prints the exact PR-based push sequence from docs/RELEASE.md Section 5.
+# then prints the PR-based push sequence from docs/RELEASE.md Section 5.
 #
 # It deliberately does NOT push, tag, or merge: `main` is branch-protected
 # (enforce_admins), so a release lands via PR. This script eliminates the
@@ -99,31 +99,10 @@ if [ "$fail" -ne 0 ]; then
     exit 1
 fi
 
-cat <<EOF
-
-All pre-flight checks passed for v$VERSION.
-
-main is branch-protected — land the release via PR (docs/RELEASE.md Section 5):
-
-  git switch -c release/v$VERSION
-  git add CHANGELOG.md shared.py
-  git commit -m "chore(release): bump to v$VERSION"
-  git push origin release/v$VERSION
-  gh pr create --fill --base main
-  gh pr merge --squash --delete-branch
-  # wait for release-smoke on the merge commit to pass BEFORE tagging (Section 5, step 4)
-  SHA=\$(gh pr view release/v$VERSION --json mergeCommit --jq '.mergeCommit.oid // empty')
-  [ -n "\$SHA" ] || { echo "The release PR is not merged; do not tag"; false; }
-  RUN=
-  for _ in \$(seq 30); do
-    RUN=\$(gh run list --workflow=release-smoke.yml --commit "\$SHA" --json databaseId --jq '.[0].databaseId // empty')
-    [ -n "\$RUN" ] && break
-    sleep 10
-  done
-  if [ -n "\$RUN" ]; then gh run watch "\$RUN" --exit-status; else echo "No release-smoke run for \$SHA after 5 minutes"; false; fi
-  git switch main && git pull --ff-only origin main
-  git tag -s v$VERSION -m "v$VERSION — <one-line summary from CHANGELOG>"
-  git push origin v$VERSION
-
-Then complete the Section 8 post-release checks.
-EOF
+# The two blocks live in docs/RELEASE.md Section 5 only; print them for $VERSION.
+printf '\nAll pre-flight checks passed for v%s.\n\n' "$VERSION"
+printf 'main is branch-protected, so the release lands via PR (docs/RELEASE.md Section 5).\n'
+printf 'Paste each block whole into bash; its first failed command stops the rest of it.\n\n'
+awk '/^# [12]\. / { on = 1 }  on { print }  /^\)$/ { if (on) print ""; on = 0 }' docs/RELEASE.md \
+    | sed "s/X\.Y\.Z/$VERSION/g"
+printf 'Then complete the Section 8 post-release checks.\n'
